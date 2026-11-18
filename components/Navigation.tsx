@@ -75,10 +75,10 @@ export function Navigation() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Refresh action count on navigation — throttled to once per 30s
+  // Refresh the badges on navigation, at most once per 10s
   // Also close the Daily Briefing slide-out when navigating to the dedicated page
   useEffect(() => {
-    if (user && Date.now() - navFetchedAt.current > 30_000) {
+    if (user && Date.now() - navFetchedAt.current > 10_000) {
       navFetchedAt.current = Date.now()
       loadNavData()
     }
@@ -87,15 +87,37 @@ export function Navigation() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pathname])
 
-  // Today asks for a fresh count after an item is cleared.
+  // A change was saved (a success toast, or a screen asking for it): recount.
+  // Debounced, so a burst of saves makes one recount, after the server has
+  // finished the change.
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
     const refresh = () => {
-      navFetchedAt.current = Date.now()
-      loadNavData()
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        navFetchedAt.current = Date.now()
+        loadNavData()
+      }, 700)
     }
     window.addEventListener('cc:nav-refresh', refresh)
-    return () => window.removeEventListener('cc:nav-refresh', refresh)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('cc:nav-refresh', refresh)
+    }
   }, [])
+
+  // Coming back to the tab after a while: new mail and overnight jobs may have changed the counts.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && user && Date.now() - navFetchedAt.current > 60_000) {
+        navFetchedAt.current = Date.now()
+        loadNavData()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user])
 
   // Close the user menu on an outside click.
   useEffect(() => {

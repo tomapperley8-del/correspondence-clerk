@@ -1,5 +1,6 @@
 'use server'
 
+import { cache } from 'react'
 import { AUTO_DRAFTS_ENABLED } from '@/lib/auto-drafts'
 import { createClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
@@ -37,16 +38,17 @@ export type TodayData = {
 const one = <T,>(v: T | T[] | null): T | null => (Array.isArray(v) ? v[0] ?? null : v)
 
 // Today's list is loaded in lib/today-source.ts, shared with the desk email (Stage 11a).
-const loadCore = loadTodayCore
+// One load per request: the header's badge and the Today page ask for the same
+// list at the same time, and the attention view is the slowest read there is.
+const loadCore = cache(async (orgId: string) => loadTodayCore(await createClient(), orgId))
 
 /** The nav badge: how many items are overdue (Stage 14a v2, no cap). Null when unavailable. */
 export async function getOverdueCount(): Promise<number | null> {
   if (!isFeatureEnabled('attentionView')) return null
-  const supabase = await createClient()
   const orgId = await getCurrentUserOrganizationId()
   if (!orgId) return null
   try {
-    const { today, items } = await loadCore(supabase, orgId)
+    const { today, items } = await loadCore(orgId)
     return overdueItems(items, today).length
   } catch {
     return null
@@ -70,7 +72,7 @@ export async function getTodayData(): Promise<{ data?: TodayData; error?: string
 
   let core: Awaited<ReturnType<typeof loadCore>>
   try {
-    core = await loadCore(supabase, orgId)
+    core = await loadCore(orgId)
   } catch (e) {
     return { error: e instanceof Error ? e.message : 'Could not load' }
   }

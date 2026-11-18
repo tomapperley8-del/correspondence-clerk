@@ -40,7 +40,11 @@ export async function GET(request: NextRequest) {
   if (!dry) {
     const { data, error } = await supabase.rpc('run_morning_pipeline')
     if (error) console.error('[desk-email] pipeline error:', error.message)
-    else pipeline = data as Record<string, unknown>
+    else {
+      pipeline = data as Record<string, unknown>
+      const stepErrors = pipeline?.errors
+      if (Array.isArray(stepErrors) && stepErrors.length > 0) console.error('[desk-email] pipeline steps failed:', stepErrors.join(' | '))
+    }
   }
 
   // Today's list for the organisation (one organisation; DESK_EMAIL_ORG_ID picks one if there are more)
