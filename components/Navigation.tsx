@@ -266,6 +266,7 @@ export function Navigation() {
   ]
 
   const menuItems: { href: string; label: string }[] = [
+    { href: '/gin-vouchers', label: 'Gin vouchers and reader emails' },
     { href: '/import/gmail', label: 'Import emails' },
     { href: '/help', label: 'Help' },
     { href: '/settings', label: 'Settings' },

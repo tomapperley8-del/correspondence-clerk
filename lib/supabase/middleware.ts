@@ -27,6 +27,7 @@ const APP_PAGES = [
   '/advertising',
   '/newsletter',
   '/listings',
+  '/gin-vouchers',
   '/outreach',
   '/data-health',
   '/search',

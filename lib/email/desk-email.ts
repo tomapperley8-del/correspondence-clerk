@@ -82,6 +82,54 @@ export interface DeskEmailInput {
   today: { date: string; items: TodayItem[] }
   /** Stage 18: the tabs' own lists, read from the same sources as the tabs. */
   tabs?: DeskTabs
+  /** Reader emails to info@ (reader_mail) and the gin code stock (gin_vouchers). */
+  readers?: ReaderDesk
+}
+
+export interface ReaderLine { who: string; subject: string | null; category: string; note?: string | null }
+
+export interface ReaderDesk {
+  /** Template replies the daily desk routine drafted in tom@'s Drafts since the last desk email. */
+  drafted: ReaderLine[]
+  /** Open reader emails that need Tom (card not arrived, digital card, anything else). */
+  needsYou: ReaderLine[]
+  /** Gin tour codes still unused. */
+  ginUnused: number
+}
+
+/** Below this many unused gin codes the desk email warns. */
+export const GIN_LOW_STOCK = 20
+
+const READER_CATEGORY: Record<string, string> = {
+  gin_voucher: 'Gin tour code',
+  lost_card: 'Lost card',
+  card_not_arrived: 'Card not arrived',
+  card_digital: 'Digital card',
+  reader_other: 'Other',
+  freebie_entry: 'Competition entry',
+}
+
+function readerSections(r: ReaderDesk): Section[] {
+  const out: Section[] = []
+  const line = (x: ReaderLine) =>
+    `${READER_CATEGORY[x.category] ?? x.category}: ${x.who}${x.subject ? `, "${x.subject}"` : ''}${x.note ? ` (${x.note})` : ''}`
+  if (r.drafted.length > 0) {
+    out.push({ heading: `Reader replies drafted (${r.drafted.length})`, items: [
+      'In your tom@ Drafts, ready to check and send:',
+      ...r.drafted.map(line),
+    ] })
+  }
+  if (r.needsYou.length > 0) {
+    const shown = r.needsYou.slice(0, 15).map(line)
+    if (r.needsYou.length > 15) shown.push(`and ${r.needsYou.length - 15} more on the Gin vouchers page`)
+    out.push({ heading: `Reader emails needing you (${r.needsYou.length})`, items: shown })
+  }
+  if (r.ginUnused < GIN_LOW_STOCK) {
+    out.push({ heading: 'Gin tour codes running low', items: [
+      `${r.ginUnused} unused code${r.ginUnused === 1 ? '' : 's'} left. Ask Sipsmith for more.`,
+    ] })
+  }
+  return out
 }
 
 export interface OutreachNextLine { name: string; bucket: string; days_quiet: number | null; draft_ready: boolean }
@@ -210,7 +258,7 @@ function pick(lines: DeskLine[], section: number, limit: number, lead?: string):
 }
 
 export function buildDeskEmail(input: DeskEmailInput): { subject: string; html: string; text: string } {
-  const { now, lines, brief, health, closed, system = [], pipeline, drafts = [], skippedCount = 0, gaps = [], today, tabs } = input
+  const { now, lines, brief, health, closed, system = [], pipeline, drafts = [], skippedCount = 0, gaps = [], today, tabs, readers } = input
 
   const sections: Section[] = []
   const add = (s: Section | null) => { if (s) sections.push(s) }
@@ -229,6 +277,9 @@ export function buildDeskEmail(input: DeskEmailInput): { subject: string; html: 
     if (skippedCount > 0) items.push(`${skippedCount} more considered and held back, for reasons like a recent conversation`)
     sections.push({ heading: `Drafts waiting in your Outlook (${drafts.length})`, items })
   }
+
+  // Reader emails to info@: template replies ready in tom@'s Drafts, the ones that need Tom, gin stock.
+  if (readers) sections.push(...readerSections(readers))
 
   // The work list, the same as Today. Replaces v_morning_desk sections 0-5
   // (your own list, you said you would, waiting on you, money, due today,
