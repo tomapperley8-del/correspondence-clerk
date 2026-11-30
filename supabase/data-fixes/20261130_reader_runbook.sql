@@ -26,7 +26,7 @@ BEGIN
   IF (length(v_body) - length(replace(v_body, a2, ''))) / length(a2) <> 1 THEN RAISE EXCEPTION 'anchor 2 not found exactly once'; END IF;
 
   INSERT INTO cc_phase0_backup (table_name, row_id, before_row, reason)
-  SELECT 'system_runbook', NULL, to_jsonb(s), 'reader_runbook 2026-11-30' FROM system_runbook s WHERE s.id = 'daily_desk';
+  SELECT 'system_runbook', md5('system_runbook:daily_desk')::uuid, to_jsonb(s), 'reader_runbook 2026-11-30' FROM system_runbook s WHERE s.id = 'daily_desk';
 
   v_body := replace(v_body, a1, ins1);
   v_body := replace(v_body, a2, ins2 || a2);
