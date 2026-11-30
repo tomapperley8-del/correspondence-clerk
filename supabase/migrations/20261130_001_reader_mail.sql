@@ -146,7 +146,7 @@ CREATE OR REPLACE FUNCTION public.record_info_mail(p_org uuid, p_rows jsonb)
 AS $$
 DECLARE
   r jsonb; v_mailbox text; v_mid text; v_from text; v_name text; v_subj text; v_body text;
-  v_reply_to text; v_first text; v_cat text; v_status text; v_note text; v_tpl record; v_code text;
+  v_reply_to text; v_first text; v_cat text; v_status text; v_note text; v_tpl_id uuid; v_tpl_text text; v_code text;
   v_text text; v_scan bigint; v_is_reader boolean; v_form boolean;
   res jsonb := jsonb_build_object('readers', 0, 'queued', 0, 'needs_you', 0, 'filed', 0, 'already_scanned', 0, 'bad', 0, 'not_reader', '[]'::jsonb);
 BEGIN
@@ -190,7 +190,7 @@ BEGIN
     END IF;
 
     v_cat := cc_reader_category(v_subj, v_body);
-    v_status := 'needs_you'; v_code := NULL; v_text := NULL; v_tpl := NULL;
+    v_status := 'needs_you'; v_code := NULL; v_text := NULL; v_tpl_id := NULL; v_tpl_text := NULL;
 
     IF v_cat = 'freebie_entry' THEN
       v_status := 'filed';
@@ -202,9 +202,9 @@ BEGIN
                  AND s.received_at > now() - interval '60 days') THEN
         v_note := 'a reply in a conversation you have already answered';
       ELSE
-        SELECT t.id, t.content_text INTO v_tpl FROM resources t
+        SELECT t.id, t.content_text INTO v_tpl_id, v_tpl_text FROM resources t
          WHERE t.organization_id = p_org AND t.trigger_key = v_cat LIMIT 1;
-        IF v_tpl.id IS NULL THEN
+        IF v_tpl_id IS NULL THEN
           v_note := 'no template has trigger key ' || v_cat;
         ELSE
           IF v_cat = 'gin_voucher' THEN
@@ -212,7 +212,7 @@ BEGIN
             IF v_code IS NULL THEN v_note := 'no gin codes left'; END IF;
           END IF;
           IF v_cat = 'lost_card' OR v_code IS NOT NULL THEN
-            v_text := cc_fill_template(v_tpl.content_text, jsonb_build_object('first_name', v_first, 'voucher_code', v_code));
+            v_text := cc_fill_template(v_tpl_text, jsonb_build_object('first_name', v_first, 'voucher_code', v_code));
             IF v_text ~ '\{\{[a-z_]+\}\}' THEN
               v_note := 'the template has a placeholder that could not be filled';
               IF v_code IS NOT NULL THEN
@@ -239,7 +239,7 @@ BEGIN
                              status, note)
     VALUES (p_org, v_scan, v_mailbox, v_mid, r->>'graph_id', r->>'web_link', v_reply_to, v_name,
             v_first, v_subj, nullif(v_body, ''), (r->>'received_at')::timestamptz, v_cat,
-            CASE WHEN v_status = 'queued' THEN v_tpl.id END, v_code,
+            CASE WHEN v_status = 'queued' THEN v_tpl_id END, v_code,
             CASE WHEN v_status = 'queued' THEN CASE WHEN coalesce(v_subj, '') ~* '^\s*re\s*:' THEN v_subj ELSE 'Re: ' || coalesce(v_subj, '') END END,
             v_text, v_status, v_note);
 
