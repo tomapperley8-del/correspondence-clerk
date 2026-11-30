@@ -95,31 +95,27 @@ export function CommandSearch() {
     setRecent(getRecent())
     setTimeout(() => inputRef.current?.focus(), 50)
 
+    // Show the saved lists at once, then always re-read them, so a renamed or
+    // new business or a ticked to-do is never up to five minutes behind.
     const cachedBiz = getCached<BusinessListItem[]>(CACHE_KEY)
-    if (cachedBiz) {
-      setBusinesses(cachedBiz)
-    } else {
-      getBusinesses().then((r) => {
-        if (!('error' in r)) {
-          const data = r.data || []
-          setBusinesses(data)
-          setCache(CACHE_KEY, data)
-        }
-      })
-    }
+    if (cachedBiz) setBusinesses(cachedBiz)
+    getBusinesses().then((r) => {
+      if (!('error' in r)) {
+        const data = r.data || []
+        setBusinesses(data)
+        setCache(CACHE_KEY, data)
+      }
+    })
 
     const cachedTasks = getCached<Task[]>(TASKS_CACHE_KEY)
-    if (cachedTasks) {
-      setTasks(cachedTasks)
-    } else {
-      getTasks().then((r) => {
-        if (!('error' in r)) {
-          const data = (r.data || []).filter(t => t.status === 'open')
-          setTasks(data)
-          setCache(TASKS_CACHE_KEY, data)
-        }
-      })
-    }
+    if (cachedTasks) setTasks(cachedTasks)
+    getTasks().then((r) => {
+      if (!('error' in r)) {
+        const data = (r.data || []).filter(t => t.status === 'open')
+        setTasks(data)
+        setCache(TASKS_CACHE_KEY, data)
+      }
+    })
   }, [open])
 
   const results = buildResults(query, businesses, tasks, recent)

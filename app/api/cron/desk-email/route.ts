@@ -5,6 +5,7 @@ import { createServiceRoleClient } from '@/lib/supabase/service-role'
 import { buildDeskEmail, WORK_ON_NEXT_BUCKETS, type CareGap, type ClosedItem, type DeskLine, type DraftItem, type DeskTabs } from '@/lib/email/desk-email'
 import { loadTodayCore, loadSystemMisses } from '@/lib/today-source'
 import { loadMentionQueue } from '@/lib/newsletter/due'
+import { loadReaderDesk } from '@/lib/readers/desk'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -40,7 +41,11 @@ export async function GET(request: NextRequest) {
   if (!dry) {
     const { data, error } = await supabase.rpc('run_morning_pipeline')
     if (error) console.error('[desk-email] pipeline error:', error.message)
-    else pipeline = data as Record<string, unknown>
+    else {
+      pipeline = data as Record<string, unknown>
+      const stepErrors = pipeline?.errors
+      if (Array.isArray(stepErrors) && stepErrors.length > 0) console.error('[desk-email] pipeline steps failed:', stepErrors.join(' | '))
+    }
   }
 
   // Today's list for the organisation (one organisation; DESK_EMAIL_ORG_ID picks one if there are more)
@@ -59,7 +64,7 @@ export async function GET(request: NextRequest) {
   }
 
   const since = new Date(now.getTime() - 24 * 3_600_000).toISOString()
-  const [linesRes, briefRes, healthRes, closedRes, draftsRes, gapsRes, letGoRes, system, tabs] = await Promise.all([
+  const [linesRes, briefRes, healthRes, closedRes, draftsRes, gapsRes, letGoRes, system, tabs, readers] = await Promise.all([
     supabase.from('v_morning_desk').select('section, heading, sort, line, is_priority'),
     supabase.from('v_daily_brief').select('*').maybeSingle(),
     supabase.from('v_system_health').select('*').maybeSingle(),
@@ -81,6 +86,8 @@ export async function GET(request: NextRequest) {
     // Stage 18: the system alarm, and the tabs' lists from the tabs' own sources
     loadSystemMisses(supabase),
     loadDeskTabs(supabase, orgId, todayCore.today),
+    // Reader emails to info@ (null until migration 20261130_001 is applied)
+    loadReaderDesk(supabase, orgId, new Date(now.getTime() - 26 * 3_600_000).toISOString()),
   ])
 
   const firstError = [linesRes, briefRes, healthRes, closedRes, draftsRes, gapsRes].find(r => r.error)?.error
@@ -127,6 +134,7 @@ export async function GET(request: NextRequest) {
     gaps: (gapsRes.data ?? []) as CareGap[],
     today: { date: todayCore.today, items: todayCore.items },
     tabs: tabs ?? undefined,
+    readers: readers ?? undefined,
   })
 
   if (dry) {

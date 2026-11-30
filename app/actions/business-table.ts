@@ -115,12 +115,32 @@ function firstString(value: unknown): string | null {
 
 type Supabase = Awaited<ReturnType<typeof createClient>>
 
-/** Reads every row of a query past the API's 1,000-row cap, a page at a time. */
+/**
+ * Reads every row of a query past the API's 1,000-row cap. The first page also
+ * asks for the total, then the remaining pages are fetched together instead of
+ * one after another (the correspondence read is eight pages, so this turns
+ * eight round trips in a row into two).
+ */
 async function fetchAll<T>(
-  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null; count?: number | null }>
 ): Promise<T[]> {
-  const out: T[] = []
-  for (let from = 0; ; from += PAGE) {
+  const first = await build(0, PAGE - 1)
+  if (first.error) throw new Error(first.error.message)
+  const out: T[] = [...(first.data ?? [])]
+  if (!first.data || first.data.length < PAGE) return out
+  const total = typeof first.count === 'number' ? first.count : null
+  if (total !== null) {
+    const starts: number[] = []
+    for (let from = PAGE; from < total; from += PAGE) starts.push(from)
+    const rest = await Promise.all(starts.map((from) => build(from, from + PAGE - 1)))
+    for (const r of rest) {
+      if (r.error) throw new Error(r.error.message)
+      out.push(...(r.data ?? []))
+    }
+    return out
+  }
+  // No total available: fall back to one page at a time.
+  for (let from = PAGE; ; from += PAGE) {
     const { data, error } = await build(from, from + PAGE - 1)
     if (error) throw new Error(error.message)
     out.push(...(data ?? []))
@@ -177,7 +197,7 @@ async function loadAll(supabase: Supabase, orgId: string) {
       supabase
         // Stage 11a: status, main contact and last in touch come from the truth layer
         .from('v_businesses')
-        .select('id, name, status, business_type, renewal_stage, outreach_stage, disposition, follow_up_after, notes, main_contact_id, last_contacted_at')
+        .select('id, name, status, business_type, renewal_stage, outreach_stage, disposition, follow_up_after, notes, main_contact_id, last_contacted_at', { count: 'exact' })
         .eq('organization_id', orgId)
         .is('merged_into', null)
         .or(`status.is.null,status.neq."${NOT_A_BUSINESS}"`)
@@ -187,7 +207,7 @@ async function loadAll(supabase: Supabase, orgId: string) {
     fetchAll<ContractRow>((from, to) =>
       supabase
         .from('contracts')
-        .select('business_id, membership_type, contract_start, contract_end, is_current, contract_amount')
+        .select('business_id, membership_type, contract_start, contract_end, is_current, contract_amount', { count: 'exact' })
         .eq('organization_id', orgId)
         .order('id')
         .range(from, to)
@@ -195,7 +215,7 @@ async function loadAll(supabase: Supabase, orgId: string) {
     fetchAll<ContactRow>((from, to) =>
       supabase
         .from('contacts')
-        .select('id, business_id, name, role, emails, phones, is_primary, is_active, name_is_placeholder')
+        .select('id, business_id, name, role, emails, phones, is_primary, is_active, name_is_placeholder', { count: 'exact' })
         .eq('organization_id', orgId)
         .order('id')
         .range(from, to)
@@ -205,7 +225,7 @@ async function loadAll(supabase: Supabase, orgId: string) {
     fetchAll<EntryRow>((from, to) =>
       supabase
         .from('correspondence')
-        .select('business_id, contact_id, entry_date, direction, subject, type, qbo:ai_metadata->>qbo_invoice_id')
+        .select('business_id, contact_id, entry_date, direction, subject, type, qbo:ai_metadata->>qbo_invoice_id', { count: 'exact' })
         .eq('organization_id', orgId)
         .not('entry_date', 'is', null)
         .or('type.is.null,type.neq.Draft')
@@ -223,7 +243,7 @@ async function loadAll(supabase: Supabase, orgId: string) {
     fetchAll<TaskRow>((from, to) =>
       supabase
         .from('tasks')
-        .select('id, business_id, title, due_date, created_at')
+        .select('id, business_id, title, due_date, created_at', { count: 'exact' })
         .eq('organization_id', orgId)
         .eq('status', 'open')
         .eq('source', 'manual')

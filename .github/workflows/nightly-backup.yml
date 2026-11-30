@@ -1,0 +1,88 @@
+# Nightly backup of the live database to Tom's Google Drive (Decision 27 Nov 2026).
+# Free: GitHub Actions + rclone. Keeps the last 7 days; older copies are deleted from the folder.
+# GitHub emails the repo owner if a scheduled run fails.
+#
+# Secrets (set once by Tom in GitHub > Settings > Secrets and variables > Actions):
+#   SUPABASE_DB_URL     Session pooler connection string (Supabase > Connect > Session pooler)
+#   BACKUP_PASSPHRASE   Long passphrase; the copies are encrypted with it. Keep it in a password manager.
+#   RCLONE_CONFIG       Contents of rclone.conf with a Google Drive remote named "gdrive"
+#
+# Restore steps: docs/backups.md
+
+name: Nightly database backup
+
+on:
+  schedule:
+    - cron: '15 3 * * *'   # 03:15 UTC every night
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DRIVE_FOLDER: 'gdrive:Correspondence Clerk backups'
+    steps:
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.121.0
+
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Dump roles, schema and data
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p dump
+          supabase db dump --db-url "$DB_URL" --role-only -f dump/roles.sql
+          supabase db dump --db-url "$DB_URL" -f dump/schema.sql
+          supabase db dump --db-url "$DB_URL" --data-only --use-copy -f dump/data.sql
+          # Sign-in accounts, so user_profiles still matches after a restore
+          supabase db dump --db-url "$DB_URL" --data-only --use-copy --schema auth -f dump/auth_data.sql
+          ls -la dump
+          # Refuse to upload an obviously broken dump
+          test "$(stat -c %s dump/data.sql)" -gt 5000000
+          grep -q 'COPY "public"."businesses"' dump/data.sql
+          grep -q 'COPY "public"."correspondence"' dump/data.sql
+
+      - name: Compress and encrypt
+        env:
+          PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$PASSPHRASE"
+          NAME="cc-backup-$(date -u +%Y-%m-%d).tar.gz.gpg"
+          tar -czf - -C dump . | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 3 --symmetric --cipher-algo AES256 -o "$NAME" 3<<<"$PASSPHRASE"
+          ls -la "$NAME"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          echo "SIZE=$(du -h "$NAME" | cut -f1)" >> "$GITHUB_ENV"
+
+      - name: Upload to Google Drive and keep 7 days
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONFIG_CONTENT" > ~/.config/rclone/rclone.conf
+          rclone copy "$NAME" "$DRIVE_FOLDER"
+          rclone lsl "$DRIVE_FOLDER" | grep -q "$NAME"
+          rclone delete "$DRIVE_FOLDER" --min-age 7d --include 'cc-backup-*.tar.gz.gpg'
+          rclone lsl "$DRIVE_FOLDER"
+
+      - name: Record the run (for the system alarm)
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          psql "$DB_URL" -v ON_ERROR_STOP=1 -c \
+            "insert into routine_heartbeat (routine, summary) values ('backup', 'Backup $NAME ($SIZE) uploaded to Google Drive')"
