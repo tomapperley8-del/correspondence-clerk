@@ -23,8 +23,6 @@ import { TodayQuickAdd } from './TodayQuickAdd'
 import { TodayCalendar, CALENDAR_CHANGED } from './TodayCalendar'
 import { addToNewsletter } from '@/components/ForNewsletterButton'
 import { ActionMenu, type MenuItem } from '@/components/ui/action-menu'
-import { FoldSection } from '@/components/ui/fold-section'
-import { FullScreenPanel, useFullScreen } from '@/components/ui/full-screen-panel'
 import { KIND, KindTag, type KindColour } from '@/components/ui/kind'
 import { ResizableSplit } from '@/components/ui/resizable-split'
 
@@ -44,11 +42,15 @@ import { ResizableSplit } from '@/components/ui/resizable-split'
 // folded section with its count (the chips went: the headings carry the same
 // counts), so every heading is on the first screen. Open sections, the detail
 // panel and the calendar scroll inside themselves.
+//
+// Today v3 (Tom, 1 Dec 2026, chosen from a mock-up): "Do next" holds the 11 most
+// pressing lines (overdue first) with Done / Tomorrow / Later on each; "The rest" is five
+// columns (Money, Renewals, Emails waiting, Your to-dos, Newsletter) showing 3 each with
+// See all, then Lapsed cards, Card pages and Snoozed as links. The detail panel stays on
+// the right with Today's diary under it (the week calendar opens from there). Nothing
+// scrolls inside the page any more.
 
 const OUTLOOK_DRAFTS = 'https://outlook.office.com/mail/drafts'
-const OVERDUE_HINT =
-  'The nav badge counts these: money more than 30 days overdue, a renewal ended in the last 30 days or ending within a week, an email waiting a week or more, a to-do past its date.'
-
 type Kind = TodayReason | 'newsletter' | 'snoozed'
 
 type Row = {
@@ -74,17 +76,6 @@ const TONE: Record<Tone, string> = {
   green: 'bg-ms-green text-ms-green-text',
   muted: 'bg-ms-muted text-ms-muted-text',
 }
-
-const SECTIONS: { key: Kind; label: string; hint: string }[] = [
-  { key: 'money_owed', label: 'Money', hint: 'QuickBooks invoices past due, with no chaser in the last 7 days.' },
-  { key: 'renewal', label: 'Renewals', hint: 'Ending in the next 45 days or ended in the last 60, with no outcome recorded.' },
-  { key: 'club_card_lapsed', label: 'Lapsed cards', hint: 'The card ended more than 60 days ago (or is not renewing) but the website page is still up.' },
-  { key: 'waiting_on_you', label: 'Waiting on you', hint: 'They wrote in the last 30 days and nothing has gone back.' },
-  { key: 'todo', label: 'To-dos', hint: 'Everything you have said you will do, and follow-up flags that are due.' },
-  { key: 'club_card', label: 'Card pages', hint: 'Member pages on the website to fix: no page, offer out of date, missing from the A-Z, map or a category, listed twice, or details that differ.' },
-  { key: 'newsletter', label: 'Newsletter', hint: "For Wednesday's newsletter. Mark each \"It has gone in\" once it has; Snooze moves one to another date, Change to makes it a to-do, call, meeting, event or deadline." },
-  { key: 'snoozed', label: 'Snoozed', hint: 'Hidden until the date shown. Wake one to put it back now.' },
-]
 
 const KIND_LABEL: Record<Kind, string> = { ...REASON_LABEL, newsletter: 'Newsletter', snoozed: 'Snoozed' }
 
@@ -219,26 +210,8 @@ export function TodayClient({
   const [opened, setOpened] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
   const [showQuiet, setShowQuiet] = useState(false)
-  /** Your to-dos box shows at its full length, remembered in this browser. */
-  const [showAllTodos, setShowAllTodos] = useState(false)
-  useEffect(() => {
-    try {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- one read of a saved preference on mount
-      if (window.localStorage.getItem('today.todos.all') === '1') setShowAllTodos(true)
-    } catch {
-      // storage blocked: keep the default
-    }
-  }, [])
-  function toggleAllTodos() {
-    setShowAllTodos((v) => {
-      try {
-        window.localStorage.setItem('today.todos.all', v ? '0' : '1')
-      } catch {
-        // storage blocked
-      }
-      return !v
-    })
-  }
+  const [picking, setPicking] = useState<string | null>(null)
+  const [pickDate, setPickDate] = useState('')
   const { today } = data
 
   // Rows cleared here stay hidden until fresh data arrives, which leaves them
@@ -259,7 +232,6 @@ export function TodayClient({
     return list.filter((r) => !gone.has(r.key))
   }, [data.items, data.snoozed, newsletter.items, today, gone])
 
-  const overdueCount = rows.filter((r) => r.overdue).length
   const quiet = data.quiet.filter((q) => !gone.has(`quiet:${q.id}`))
 
   function changed() {
@@ -355,34 +327,95 @@ export function TodayClient({
 
   const actions: PanelActions = { run, remove, removeNewsletter, busy, today, changed, wednesday: newsletter.wednesday }
 
-  const todoRows = rows.filter((r) => r.kind === 'todo')
-  const current = rows.find((r) => r.key === selected) ?? rows.find((r) => r.kind !== 'snoozed') ?? null
-  const listProps = { selected: current?.key ?? null, opened, choose, renderInline: (row: Row) => <DetailPanel row={row} detail={row.business_id ? details.get(row.business_id) : undefined} actions={actions} inline /> }
+  /** Tomorrow / a picked date, without opening the panel: to-dos and newsletter items move, everything else is snoozed. */
+  function canMove(row: Row): boolean {
+    const i = row.item
+    return !!row.nl || (!!i && (i.reason === 'todo' ? !!i.ref_id : !!i.business_id))
+  }
+  function moveRow(row: Row, date: string) {
+    setPicking(null)
+    if (row.nl) {
+      const n = row.nl
+      run(row.key, () => moveNewsletterItem(n.kind, n.ref_id, date), `Moved to ${dateGB(date)}`)
+      return
+    }
+    const i = row.item
+    if (!i) return
+    if (i.reason === 'todo') {
+      run(i.key, () => (i.todo_kind === 'flag' ? moveFollowUpFlag(i.ref_id!, date) : updateTask(i.ref_id!, { due_date: date })), `Moved to ${dateGB(date)}`)
+    } else {
+      run(i.key, () => snoozeBusinessAttention(i.business_id!, date), `${i.business_name}: back on ${dateGB(date)}`)
+    }
+  }
 
-  const todos = (
-    <FoldSection
-      storageKey="today.todos"
-      title="Your to-dos"
-      big
-      band="todo"
-      defaultOpen
-      count={todoRows.length}
-      badge={todoRows.some((r) => r.overdue) ? <span className="shrink-0 whitespace-nowrap text-xs font-semibold px-2 py-0.5 rounded-full bg-white text-kind-overdue" style={{ fontFamily: 'var(--font-sans)' }}>{todoRows.filter((r) => r.overdue).length} overdue</span> : undefined}
-      scroll={showAllTodos ? '' : 'max-h-[10vh] sm:max-h-[16vh] lg:max-h-[24vh]'}
-      controls={
-        <>
-          {todoRows.length > 0 && (
-            <button type="button" className={`${btnBase} bg-ms-band text-white hover:bg-ms-band-hover`} aria-pressed={showAllTodos} onClick={toggleAllTodos}>
-              {showAllTodos ? 'Show fewer' : 'Show all'}
-            </button>
-          )}
-          <button type="button" className={`${btnBase} bg-ms-band text-white hover:bg-ms-band-hover`} aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
-            + Add to-do
+  /** The buttons on a Do next line (Tom, 1 Dec): Done for to-dos, Tomorrow, and Later with a date. */
+  function quick(row: Row): React.ReactNode {
+    const i = row.item
+    const isBusy = busy === row.key
+    const small = 'inline-flex items-center text-xs font-semibold px-2 min-h-8 rounded-sm border border-black/[0.12] bg-white text-brand-dark hover:bg-brand-warm disabled:opacity-50 whitespace-nowrap'
+    if (picking === row.key) {
+      return (
+        <form
+          className="flex items-center gap-1 pr-2"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (pickDate) moveRow(row, pickDate)
+          }}
+        >
+          <label className="sr-only" htmlFor={`pick-${row.key}`}>Date for {row.title}</label>
+          <input id={`pick-${row.key}`} type="date" min={addDays(today, 1)} value={pickDate} onChange={(e) => setPickDate(e.target.value)} className="text-xs border border-black/[0.12] rounded-sm px-1 min-h-8" />
+          <button type="submit" disabled={isBusy || !pickDate} className={small}>Move</button>
+          <button type="button" className={small} onClick={() => setPicking(null)}>Cancel</button>
+        </form>
+      )
+    }
+    return (
+      <div className="flex items-center gap-1 pr-2">
+        {i?.reason === 'todo' && i.ref_id && (
+          <button type="button" disabled={isBusy} className={small} onClick={() => run(i.key, () => (i.todo_kind === 'flag' ? clearFollowUpFlag(i.ref_id!) : updateTask(i.ref_id!, { status: 'done' })), 'Done')}>
+            Done<span className="sr-only">: {row.title}</span>
           </button>
-        </>
-      }
-      className="shadow-[var(--shadow-sm)]"
-    >
+        )}
+        {canMove(row) && (
+          <>
+            <button type="button" disabled={isBusy} className={cn(small, 'hidden sm:inline-flex')} onClick={() => moveRow(row, addDays(today, 1))}>
+              Tomorrow<span className="sr-only">: {row.title}</span>
+            </button>
+            <button type="button" disabled={isBusy} className={cn(small, 'hidden sm:inline-flex')} onClick={() => { setPicking(row.key); setPickDate(addDays(today, 7)) }}>
+              Later<span className="sr-only">: {row.title}</span>
+            </button>
+          </>
+        )}
+      </div>
+    )
+  }
+
+  // Today v3 (Tom, 1 Dec 2026): Do next (the 11 most pressing, overdue first), the rest
+  // in five columns of 3 with "See all", today's diary under the detail panel, and
+  // no boxes that scroll inside the page.
+  const live = rows.filter((r) => r.kind !== 'snoozed')
+  const doNext = [...live].sort((a, b) => Number(b.overdue) - Number(a.overdue)).slice(0, DO_NEXT)
+  const inDoNext = new Set(doNext.map((r) => r.key))
+  const rest = live.filter((r) => !inDoNext.has(r.key))
+  const snoozedRows = rows.filter((r) => r.kind === 'snoozed')
+
+  const current = rows.find((r) => r.key === selected) ?? doNext[0] ?? null
+  const listProps: ListProps = { selected: current?.key ?? null, opened, choose, renderInline: (row: Row) => <DetailPanel row={row} detail={row.business_id ? details.get(row.business_id) : undefined} actions={actions} inline /> }
+
+  // The panel follows the first row until one is chosen.
+  useEffect(() => {
+    if (!selected && current?.business_id) loadDetail(current.business_id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load once per first row
+  }, [current?.key, selected])
+
+  const doNextBox = (
+    <section aria-labelledby="do-next-h" className={CARD}>
+      <div className="flex items-center gap-3 px-3 py-2 border-b border-black/[0.08]">
+        <h2 id="do-next-h" className="text-xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>Do next</h2>
+        <button type="button" className={`${btnBase} ml-auto bg-ms-band text-white hover:bg-ms-band-hover`} aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
+          + Add to-do
+        </button>
+      </div>
       {adding && (
         <div className="bg-ms-green/40 border-b border-ms-green p-3">
           <TodayQuickAdd
@@ -396,38 +429,20 @@ export function TodayClient({
           />
         </div>
       )}
-      {todoRows.length === 0 ? (
-        <p className="text-sm text-gray-700 px-3 py-2">No to-dos. Use + Add to-do for anything you have said you will do.</p>
+      {doNext.length === 0 ? (
+        <p className="text-sm text-gray-700 px-3 py-3">Nothing to do next.</p>
       ) : (
-        <RowList rows={todoRows} label="Your to-dos" {...listProps} />
+        <RowList rows={doNext} label="Do next" showKind numbered extra={quick} {...listProps} />
       )}
-    </FoldSection>
+    </section>
   )
-
-  // Under the list on a computer; under the calendar on a phone, so the calendar's heading stays on the first screen.
-  const other = <OtherThings data={data} quiet={quiet} showQuiet={showQuiet} setShowQuiet={setShowQuiet} busy={busy} run={run} />
-
-  const list = (
-    <FullScreenPanel title="Needs attention" headingId="attention-h" band="attention" bodyClassName="p-0">
-      <div>
-        <AttentionList rows={rows.filter((r) => r.kind !== 'todo')} {...listProps} />
-        <div className="hidden lg:block px-3 py-2 border-t border-black/[0.08]">{other}</div>
-      </div>
-    </FullScreenPanel>
-  )
-
-  // The panel follows the first row until one is chosen.
-  useEffect(() => {
-    if (!selected && current?.business_id) loadDetail(current.business_id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- load once per first row
-  }, [current?.key, selected])
 
   const side = (
     <div className="space-y-3">
       <section
         id="today-detail"
         aria-label="Detail"
-        className={cn(CARD, 'hidden lg:block p-4 max-h-[42vh] overflow-y-auto overscroll-contain')}
+        className={cn(CARD, 'hidden lg:block p-4')}
         onKeyDown={(e) => {
           if (e.key === 'Escape' && !e.defaultPrevented && (e.target as HTMLElement).closest('[role="menu"]') === null) {
             document.querySelector<HTMLElement>('button[data-row][aria-current="true"], button[data-row][tabindex="0"]')?.focus()
@@ -437,26 +452,130 @@ export function TodayClient({
         {current ? (
           <DetailPanel row={current} detail={current.business_id ? details.get(current.business_id) : undefined} actions={actions} />
         ) : (
-          <p className="text-sm text-gray-700">Nothing needs attention. Choose a row to see it here.</p>
+          <p className="text-sm text-gray-700">Choose a line to see it here.</p>
         )}
       </section>
-      <TodayCalendar today={today} initialItems={calendar} onChanged={() => { refreshNav(); router.refresh() }} />
-      <div className="lg:hidden">{other}</div>
+      <TodayDiary today={today} calendar={calendar} onChanged={() => { refreshNav(); router.refresh() }} />
     </div>
   )
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <header className="flex flex-wrap items-baseline gap-x-4">
         <h1 className="text-2xl sm:text-3xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>Today</h1>
         <p className="text-sm text-gray-700">
-          <strong className="text-ms-red-text">{overdueCount} overdue.</strong>{' '}
-          {rows.filter((r) => r.kind !== 'snoozed').length} in the list<span className="hidden sm:inline">, nothing hidden</span>.
+          {doNext.length} to do next{rest.length > 0 && <>, {rest.length} can wait</>}.
           {data.owed > 0 && <> £{data.owed.toLocaleString('en-GB', { maximumFractionDigits: 2 })} owed.</>}
         </p>
       </header>
-      <ResizableSplit storageKey="cc.today.split.v2" defaultPercent={55} label="Resize the list and the detail panel" first={<div className="space-y-2 sm:space-y-3">{todos}{list}</div>} second={side} />
+      <ResizableSplit storageKey="cc.today.split.v3" defaultPercent={60} label="Resize the list and the detail panel" first={doNextBox} second={side} />
+      <TheRest rows={rest} snoozed={snoozedRows} listProps={listProps} />
+      <div className="px-1"><OtherThings data={data} quiet={quiet} showQuiet={showQuiet} setShowQuiet={setShowQuiet} busy={busy} run={run} /></div>
     </div>
+  )
+}
+
+/** How many lines Do next shows (Tom, 1 Dec 2026). */
+const DO_NEXT = 11
+
+const COLUMNS: { key: Kind; label: string }[] = [
+  { key: 'money_owed', label: 'Money' },
+  { key: 'renewal', label: 'Renewals' },
+  { key: 'waiting_on_you', label: 'Emails waiting' },
+  { key: 'todo', label: 'Your to-dos' },
+  { key: 'newsletter', label: 'Newsletter' },
+]
+const ALSO: { key: Kind; label: string }[] = [
+  { key: 'club_card_lapsed', label: 'Lapsed cards' },
+  { key: 'club_card', label: 'Card pages' },
+  { key: 'snoozed', label: 'Snoozed' },
+]
+
+/** Everything not in Do next: five columns showing 3 each, then lapsed cards, card pages and snoozed as links that open a list. */
+function TheRest({ rows, snoozed, listProps }: { rows: Row[]; snoozed: Row[]; listProps: ListProps }) {
+  const [all, setAll] = useState<Set<string>>(new Set())
+  const [also, setAlso] = useState<Kind | null>(null)
+  const toggle = (k: string) =>
+    setAll((s) => {
+      const n = new Set(s)
+      if (n.has(k)) n.delete(k)
+      else n.add(k)
+      return n
+    })
+  const alsoRows = (k: Kind) => (k === 'snoozed' ? snoozed : rows.filter((r) => r.kind === k))
+  return (
+    <section aria-labelledby="rest-h" className="space-y-2">
+      <h2 id="rest-h" className="text-xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>The rest</h2>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        {COLUMNS.map((c) => {
+          const list = rows.filter((r) => r.kind === c.key)
+          const open = all.has(c.key)
+          return (
+            <div key={c.key} className={cn(CARD, 'min-w-0')}>
+              <div className="flex items-center gap-2 px-3 py-2 border-b border-black/[0.08]">
+                <KindTag kind={KIND_COLOUR[c.key]}>{c.label}</KindTag>
+                <span className="ml-auto text-sm font-semibold text-brand-dark">{list.length}</span>
+              </div>
+              {list.length === 0 ? (
+                <p className="text-xs text-gray-600 px-3 py-2">Nothing here.</p>
+              ) : (
+                <RowList rows={open ? list : list.slice(0, 3)} label={c.label} compact {...listProps} />
+              )}
+              {list.length > 3 && (
+                <button type="button" className={`${linkBtn} px-3`} aria-expanded={open} onClick={() => toggle(c.key)}>
+                  {open ? 'Show 3' : `See all ${list.length}`}
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <p className="flex flex-wrap items-center gap-x-4 text-sm">
+        {ALSO.map((a) => (
+          <button key={a.key} type="button" className={linkBtn} aria-expanded={also === a.key} onClick={() => setAlso((v) => (v === a.key ? null : a.key))}>
+            {a.label} {alsoRows(a.key).length}{also === a.key ? ' (hide)' : ''}
+          </button>
+        ))}
+      </p>
+      {also && (
+        <div className={CARD}>
+          {alsoRows(also).length === 0 ? <p className="text-sm text-gray-700 px-3 py-2">Nothing here.</p> : <RowList rows={alsoRows(also)} label={KIND_LABEL[also]} {...listProps} />}
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** Today's diary (Tom, 1 Dec 2026: today only), with the full calendar a click away. */
+function TodayDiary({ today, calendar, onChanged }: { today: string; calendar: CalendarItem[]; onChanged: () => void }) {
+  const [week, setWeek] = useState(false)
+  const items = calendar.filter((c) => c.date === today && !c.done).sort((a, b) => (a.time ?? '99').localeCompare(b.time ?? '99'))
+  return (
+    <section aria-labelledby="diary-h" className={cn(CARD, 'p-3')}>
+      <div className="flex items-center gap-2">
+        <h2 id="diary-h" className="text-xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>Today&apos;s diary</h2>
+        <button type="button" className={`${linkBtn} ml-auto`} aria-expanded={week} onClick={() => setWeek((w) => !w)}>
+          {week ? 'Hide the calendar' : 'Show the calendar'}
+        </button>
+      </div>
+      {items.length === 0 ? (
+        <p className="text-sm text-gray-700">Nothing in the diary today.</p>
+      ) : (
+        <ul className="text-sm divide-y divide-black/[0.05]">
+          {items.map((c) => (
+            <li key={c.key} className="py-1.5 flex gap-2">
+              {c.time && <span className="text-gray-600 tabular-nums">{c.time.slice(0, 5)}</span>}
+              {c.business_id ? (
+                <Link href={`/businesses/${c.business_id}`} className="text-brand-dark hover:underline">{c.title}</Link>
+              ) : (
+                <span className="text-brand-dark">{c.title}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {week && <div className="mt-3"><TodayCalendar today={today} initialItems={calendar} onChanged={onChanged} /></div>}
+    </section>
   )
 }
 
@@ -480,6 +599,12 @@ function OtherThings({
   return (
     <div className="text-xs text-gray-700">
       <p className="flex flex-wrap items-center gap-x-4 gap-y-0">
+        {data.readers.needsYou > 0 && <Link href="/gin-vouchers" className={linkBtn}>{plural(data.readers.needsYou, 'reader email')} for you</Link>}
+        {data.readers.drafted > 0 && (
+          <a href={OUTLOOK_DRAFTS} target="_blank" rel="noopener noreferrer" className={linkBtn}>
+            {plural(data.readers.drafted, 'reader reply')} in your Drafts to send<span className="sr-only"> (opens in a new tab)</span>
+          </a>
+        )}
         <Link href="/outreach" className={linkBtn}>{plural(data.newLeads, 'new lead')}</Link>
         {data.clubCardToMatch > 0 && <Link href="/businesses/club-card-pages" className={linkBtn}>{plural(data.clubCardToMatch, 'card page')} to match</Link>}
         <a href={OUTLOOK_DRAFTS} target="_blank" rel="noopener noreferrer" className={linkBtn}>
@@ -520,7 +645,7 @@ type ListProps = {
  * list; Enter opens it (on a phone, under the row). The chosen row, or else
  * the first, is the list's one Tab stop.
  */
-function RowList({ rows, label, selected, opened, choose, renderInline, showKind = false }: ListProps & { rows: Row[]; label: string; showKind?: boolean }) {
+function RowList({ rows, label, selected, opened, choose, renderInline, showKind = false, numbered = false, compact = false, extra }: ListProps & { rows: Row[]; label: string; showKind?: boolean; numbered?: boolean; compact?: boolean; extra?: (row: Row) => React.ReactNode }) {
   const listRef = useRef<HTMLUListElement>(null)
   const focusKey = rows.some((r) => r.key === selected) ? selected : rows[0]?.key
 
@@ -539,10 +664,11 @@ function RowList({ rows, label, selected, opened, choose, renderInline, showKind
 
   return (
     <ul ref={listRef} aria-label={label} onKeyDown={onKey}>
-      {rows.map((r) => {
+      {rows.map((r, n) => {
         const on = r.key === selected
         return (
           <li key={r.key} className="border-b border-ms-grid last:border-b-0">
+            <div className={cn('flex items-center', on ? 'bg-ms-green/50' : 'bg-white')}>
             <button
               type="button"
               data-row={r.key}
@@ -558,10 +684,11 @@ function RowList({ rows, label, selected, opened, choose, renderInline, showKind
                 }
               }}
               className={cn(
-                'w-full text-left flex items-start gap-3 px-3 py-2 border-l-[3px] transition-colors duration-200 ease-out focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-navy',
+                'min-w-0 flex-1 text-left flex items-start gap-3 px-3 py-2 border-l-[3px] transition-colors duration-200 ease-out focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-navy',
                 on ? 'bg-ms-green/50 border-ms-band' : 'bg-white border-transparent hover:bg-brand-warm',
               )}
             >
+              {numbered && <span className="shrink-0 w-5 text-right text-sm text-gray-500 tabular-nums">{n + 1}</span>}
               <span className="min-w-0 flex-1">
                 <span className="block font-semibold text-brand-dark truncate" title={r.title}>{r.title}</span>
                 <span className="block text-xs text-gray-600 truncate" title={r.detail}>
@@ -569,54 +696,15 @@ function RowList({ rows, label, selected, opened, choose, renderInline, showKind
                 </span>
               </span>
               {showKind && <KindTag kind={KIND_COLOUR[r.kind]} className="mt-0.5 hidden sm:inline-flex">{KIND_LABEL[r.kind]}</KindTag>}
-              <span className={cn('shrink-0 mt-0.5 text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap', TONE[r.pill.tone])}>{r.pill.text}</span>
+              {!compact && <span className={cn('shrink-0 mt-0.5 text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap', TONE[r.pill.tone])}>{r.pill.text}</span>}
             </button>
+            {extra?.(r)}
+            </div>
             {opened === r.key && <div className="lg:hidden px-3 pb-3 pt-1 bg-ms-green/20">{renderInline(r)}</div>}
           </li>
         )
       })}
     </ul>
-  )
-}
-
-/**
- * Everything but your to-dos, as folded sections with counts: Overdue first,
- * then one per kind holding the rest, then Snoozed. Which are open is
- * remembered in this browser; an open one scrolls inside itself (full screen
- * shows them at full height).
- */
-function AttentionList({ rows, ...listProps }: ListProps & { rows: Row[] }) {
-  const full = useFullScreen()
-  const live = rows.filter((r) => r.kind !== 'snoozed')
-  const groups: { key: string; label: string; hint?: string; rows: Row[] }[] = [
-    { key: 'overdue', label: 'Overdue', hint: OVERDUE_HINT, rows: live.filter((r) => r.overdue) },
-    ...SECTIONS.filter((c) => c.key !== 'todo').map((c) => ({
-      key: c.key as string,
-      label: c.label,
-      hint: c.hint,
-      rows: c.key === 'snoozed' ? rows.filter((r) => r.kind === 'snoozed') : live.filter((r) => r.kind === c.key && !r.overdue),
-    })),
-  ].filter((g) => g.rows.length > 0)
-
-  if (groups.length === 0) return <p className="text-sm text-gray-700 px-3 py-3">Nothing needs attention.</p>
-  return (
-    <div>
-      {groups.map((g) => (
-        <FoldSection
-          key={g.key}
-          storageKey={`today.group.${g.key}`}
-          heading="h3"
-          title={g.label}
-          count={g.rows.length}
-          tone={g.key === 'overdue' ? 'alert' : 'plain'}
-          kind={g.key === 'overdue' ? undefined : KIND_COLOUR[g.key as Kind]}
-          hint={g.hint}
-          scroll={full ? '' : 'max-h-[40vh]'}
-        >
-          <RowList rows={g.rows} label={g.label} showKind={g.key === 'overdue'} {...listProps} />
-        </FoldSection>
-      ))}
-    </div>
   )
 }
 

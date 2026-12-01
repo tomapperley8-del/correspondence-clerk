@@ -33,6 +33,8 @@ export type TodayData = {
   /** Club Card pages waiting for Tom on the matching page. */
   clubCardToMatch: number
   quiet: QuietReminder[]
+  /** Reader emails to info@ (30 Nov 2026): waiting for Tom, and replies drafted in tom@'s Drafts not yet seen sent. */
+  readers: { needsYou: number; drafted: number }
 }
 
 const one = <T,>(v: T | T[] | null): T | null => (Array.isArray(v) ? v[0] ?? null : v)
@@ -79,7 +81,7 @@ export async function getTodayData(): Promise<{ data?: TodayData; error?: string
   const { today, rows, items } = core
   const draftsSince = new Date(Date.now() - 14 * 86_400_000).toISOString()
 
-  const [leadsRes, draftsRes, quietRes, toMatchRes] = await Promise.all([
+  const [leadsRes, draftsRes, quietRes, toMatchRes, readersYouRes, readersDraftRes] = await Promise.all([
     supabase.from('prospect_leads').select('id', { count: 'exact', head: true }).eq('status', 'new'),
     AUTO_DRAFTS_ENABLED
       ? supabase
@@ -103,6 +105,8 @@ export async function getTodayData(): Promise<{ data?: TodayData; error?: string
       .eq('organization_id', orgId)
       .is('gone_at', null)
       .in('match_status', ['unmatched', 'suggested']),
+    supabase.from('reader_mail').select('id', { count: 'exact', head: true }).eq('organization_id', orgId).eq('status', 'needs_you'),
+    supabase.from('reader_mail').select('id', { count: 'exact', head: true }).eq('organization_id', orgId).eq('status', 'drafted'),
   ])
 
   const quiet: QuietReminder[] = (quietRes.data ?? []).map((t) => {
@@ -127,6 +131,7 @@ export async function getTodayData(): Promise<{ data?: TodayData; error?: string
       draftsReady: draftsRes.count ?? 0,
       clubCardToMatch: toMatchRes.count ?? 0,
       quiet,
+      readers: { needsYou: readersYouRes.count ?? 0, drafted: readersDraftRes.count ?? 0 },
     },
   }
 }
