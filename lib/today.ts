@@ -34,6 +34,11 @@ export const REASON_LABEL: Record<TodayReason, string> = {
 // The attention view's order (Stage 6b put the two Club Card reasons in).
 const REASON_WEIGHT: Record<TodayReason, number> = { money_owed: 6, renewal: 5, club_card_lapsed: 4, waiting_on_you: 3, todo: 2, club_card: 1 }
 
+/** What a hidden line is matched on (today_hidden, 1 Dec 2026): its date and its detail. A change brings it back. */
+export function hideFingerprint(i: Pick<TodayItem, 'since' | 'detail'>): string {
+  return `${i.since ?? ''}|${i.detail}`
+}
+
 /** Whole days from `since` to `today` (both YYYY-MM-DD); negative when `since` is in the future. */
 export function daysFrom(since: string | null, today: string): number | null {
   if (!since) return null

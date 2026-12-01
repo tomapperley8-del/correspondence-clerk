@@ -70,6 +70,26 @@ export async function reorderTodayPins(itemKeys: string[]): Promise<{ error?: st
   return failed?.error ? { error: failed.error.message } : {}
 }
 
+/** Not relevant: hide a line until it changes (money, renewals, lapsed cards, card pages). */
+export async function hideTodayItem(itemKey: string, fingerprint: string, label: string | null): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { error } = await c.supabase
+    .from('today_hidden')
+    .upsert({ organization_id: c.orgId, item_key: itemKey, fingerprint, label }, { onConflict: 'organization_id,item_key' })
+  if (error) return { error: error.message }
+  await c.supabase.from('today_pins').delete().eq('organization_id', c.orgId).eq('item_key', itemKey)
+  return {}
+}
+
+/** Put a hidden line back. */
+export async function unhideTodayItem(itemKey: string): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { error } = await c.supabase.from('today_hidden').delete().eq('organization_id', c.orgId).eq('item_key', itemKey)
+  return error ? { error: error.message } : {}
+}
+
 /** A typed line: an ordinary hand-written to-do (in Tom's words, untouched), pinned to My list. */
 export async function addTypedTodayItem(input: { title: string; due_date?: string | null; business_id?: string | null }): Promise<{ error?: string }> {
   const title = input.title.trim()
