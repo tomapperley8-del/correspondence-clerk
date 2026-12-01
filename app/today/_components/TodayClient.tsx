@@ -19,7 +19,7 @@ import {
 } from '@/app/actions/calendar'
 import { CALENDAR_KINDS, type CalendarKind } from '@/lib/calendar'
 import { REASON_LABEL, addDays, ageWords, daysFrom, isOverdue, todayOrder, type TodayItem, type TodayReason } from '@/lib/today'
-import { TodayQuickAdd } from './TodayQuickAdd'
+import { pinTodayItem, unpinTodayItems, reorderTodayPins, addTypedTodayItem, type TodayPin } from '@/app/actions/today-pins'
 import { TodayCalendar, CALENDAR_CHANGED } from './TodayCalendar'
 import { addToNewsletter } from '@/components/ForNewsletterButton'
 import { ActionMenu, type MenuItem } from '@/components/ui/action-menu'
@@ -49,6 +49,11 @@ import { ResizableSplit } from '@/components/ui/resizable-split'
 // See all, then Lapsed cards, Card pages and Snoozed as links. The detail panel stays on
 // the right with Today's diary under it (the week calendar opens from there). Nothing
 // scrolls inside the page any more.
+//
+// Today v4 (Tom, 1 Dec 2026, same day): Do next and the columns gave way to "My list", which
+// holds only what Tom copies in from the dropdowns (Add to my list) or types, in his order
+// (drag, or Alt+Up/Down), with Done and Take off; every kind of line sits in its own dropdown
+// under "Everything". A pinned line drops off by itself once its cause has gone (today_pins).
 
 const OUTLOOK_DRAFTS = 'https://outlook.office.com/mail/drafts'
 type Kind = TodayReason | 'newsletter' | 'snoozed'
@@ -194,8 +199,10 @@ export function TodayClient({
   data,
   calendar,
   newsletter,
+  pins,
 }: {
   data: TodayData
+  pins: TodayPin[]
   calendar: CalendarItem[]
   newsletter: { wednesday: string; items: NewsletterItem[] }
 }) {
@@ -208,10 +215,9 @@ export function TodayClient({
   const [selected, setSelected] = useState<string | null>(null)
   /** On a phone the detail opens under its row only once a row is chosen. */
   const [opened, setOpened] = useState<string | null>(null)
-  const [adding, setAdding] = useState(false)
   const [showQuiet, setShowQuiet] = useState(false)
-  const [picking, setPicking] = useState<string | null>(null)
-  const [pickDate, setPickDate] = useState('')
+  /** My list (Tom, 1 Dec): his pins, in his order; changed here first, then saved. */
+  const [myPins, setMyPins] = useState<TodayPin[]>(pins)
   const { today } = data
 
   // Rows cleared here stay hidden until fresh data arrives, which leaves them
@@ -327,114 +333,124 @@ export function TodayClient({
 
   const actions: PanelActions = { run, remove, removeNewsletter, busy, today, changed, wednesday: newsletter.wednesday }
 
-  /** Tomorrow / a picked date, without opening the panel: to-dos and newsletter items move, everything else is snoozed. */
-  function canMove(row: Row): boolean {
-    const i = row.item
-    return !!row.nl || (!!i && (i.reason === 'todo' ? !!i.ref_id : !!i.business_id))
-  }
-  function moveRow(row: Row, date: string) {
-    setPicking(null)
-    if (row.nl) {
-      const n = row.nl
-      run(row.key, () => moveNewsletterItem(n.kind, n.ref_id, date), `Moved to ${dateGB(date)}`)
-      return
-    }
-    const i = row.item
-    if (!i) return
-    if (i.reason === 'todo') {
-      run(i.key, () => (i.todo_kind === 'flag' ? moveFollowUpFlag(i.ref_id!, date) : updateTask(i.ref_id!, { due_date: date })), `Moved to ${dateGB(date)}`)
-    } else {
-      run(i.key, () => snoozeBusinessAttention(i.business_id!, date), `${i.business_name}: back on ${dateGB(date)}`)
-    }
-  }
-
-  /** The buttons on a Do next line (Tom, 1 Dec): Done for to-dos, Tomorrow, and Later with a date. */
-  function quick(row: Row): React.ReactNode {
-    const i = row.item
-    const isBusy = busy === row.key
-    const small = 'inline-flex items-center text-xs font-semibold px-2 min-h-8 rounded-sm border border-black/[0.12] bg-white text-brand-dark hover:bg-brand-warm disabled:opacity-50 whitespace-nowrap'
-    if (picking === row.key) {
-      return (
-        <form
-          className="flex items-center gap-1 pr-2"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (pickDate) moveRow(row, pickDate)
-          }}
-        >
-          <label className="sr-only" htmlFor={`pick-${row.key}`}>Date for {row.title}</label>
-          <input id={`pick-${row.key}`} type="date" min={addDays(today, 1)} value={pickDate} onChange={(e) => setPickDate(e.target.value)} className="text-xs border border-black/[0.12] rounded-sm px-1 min-h-8" />
-          <button type="submit" disabled={isBusy || !pickDate} className={small}>Move</button>
-          <button type="button" className={small} onClick={() => setPicking(null)}>Cancel</button>
-        </form>
-      )
-    }
-    return (
-      <div className="flex items-center gap-1 pr-2">
-        {i?.reason === 'todo' && i.ref_id && (
-          <button type="button" disabled={isBusy} className={small} onClick={() => run(i.key, () => (i.todo_kind === 'flag' ? clearFollowUpFlag(i.ref_id!) : updateTask(i.ref_id!, { status: 'done' })), 'Done')}>
-            Done<span className="sr-only">: {row.title}</span>
-          </button>
-        )}
-        {canMove(row) && (
-          <>
-            <button type="button" disabled={isBusy} className={cn(small, 'hidden sm:inline-flex')} onClick={() => moveRow(row, addDays(today, 1))}>
-              Tomorrow<span className="sr-only">: {row.title}</span>
-            </button>
-            <button type="button" disabled={isBusy} className={cn(small, 'hidden sm:inline-flex')} onClick={() => { setPicking(row.key); setPickDate(addDays(today, 7)) }}>
-              Later<span className="sr-only">: {row.title}</span>
-            </button>
-          </>
-        )}
-      </div>
-    )
-  }
-
-  // Today v3 (Tom, 1 Dec 2026): Do next (the 11 most pressing, overdue first), the rest
-  // in five columns of 3 with "See all", today's diary under the detail panel, and
-  // no boxes that scroll inside the page.
+  // Today v4 (Tom, 1 Dec 2026): "My list" on top, chosen by Tom (copied from the dropdowns
+  // below, or typed), in his order; every kind of line in its own dropdown underneath.
   const live = rows.filter((r) => r.kind !== 'snoozed')
-  const doNext = [...live].sort((a, b) => Number(b.overdue) - Number(a.overdue)).slice(0, DO_NEXT)
-  const inDoNext = new Set(doNext.map((r) => r.key))
-  const rest = live.filter((r) => !inDoNext.has(r.key))
   const snoozedRows = rows.filter((r) => r.kind === 'snoozed')
+  const byKey = new Map(live.map((r) => [r.key, r]))
+  const snoozedByBiz = new Map(snoozedRows.map((r) => [r.business_id, r]))
+  /** A pin's line: the live one, or the business's snoozed line while it is snoozed. */
+  const lineFor = (key: string): Row | undefined => {
+    const hit = byKey.get(key)
+    if (hit) return hit
+    const [reason, id] = key.split(':')
+    return reason && id && reason in REASON_LABEL ? snoozedByBiz.get(id) : undefined
+  }
+  const myRows = myPins.map((p) => ({ pin: p, row: lineFor(p.item_key) })).filter((x): x is { pin: TodayPin; row: Row } => !!x.row)
+  const pinned = new Set(myPins.map((p) => p.item_key))
 
-  const current = rows.find((r) => r.key === selected) ?? doNext[0] ?? null
+  // Pins whose line has gone (paid, replied, done) drop off by themselves (Tom, 1 Dec).
+  const staleKeys = myPins.filter((p) => !lineFor(p.item_key)).map((p) => p.item_key).join('|')
+  useEffect(() => {
+    if (!staleKeys) return
+    const keys = staleKeys.split('|')
+    setMyPins((ps) => ps.filter((p) => !keys.includes(p.item_key)))
+    unpinTodayItems(keys)
+  }, [staleKeys])
+
+  function pin(row: Row) {
+    if (pinned.has(row.key)) return
+    setMyPins((ps) => [...ps, { item_key: row.key, position: (ps.at(-1)?.position ?? 0) + 1, label: row.title }])
+    pinTodayItem(row.key, row.title).then((r) => {
+      if (r.error) {
+        toast.error(r.error)
+        setMyPins((ps) => ps.filter((p) => p.item_key !== row.key))
+      } else toast.success(`On your list: ${row.title}`)
+    })
+  }
+  function unpin(key: string) {
+    const before = myPins
+    setMyPins((ps) => ps.filter((p) => p.item_key !== key))
+    unpinTodayItems([key]).then((r) => {
+      if (r.error) {
+        toast.error(r.error)
+        setMyPins(before)
+      }
+    })
+  }
+  /** Done: a to-do is finished; anything else just comes off My list (its own buttons are in the panel). */
+  function done(row: Row) {
+    const i = row.item
+    if (i?.reason === 'todo' && i.ref_id) {
+      run(i.key, () => (i.todo_kind === 'flag' ? clearFollowUpFlag(i.ref_id!) : updateTask(i.ref_id!, { status: 'done' })), 'Done')
+    }
+    unpin(row.key)
+  }
+  function reorder(from: string, to: string) {
+    if (from === to) return
+    const keys = myPins.map((p) => p.item_key)
+    const a = keys.indexOf(from)
+    const b = keys.indexOf(to)
+    if (a < 0 || b < 0) return
+    keys.splice(b, 0, keys.splice(a, 1)[0])
+    const before = myPins
+    setMyPins(keys.map((k, n) => ({ ...myPins.find((p) => p.item_key === k)!, position: n + 1 })))
+    reorderTodayPins(keys).then((r) => {
+      if (r.error) {
+        toast.error(r.error)
+        setMyPins(before)
+      }
+    })
+  }
+
+  const current = rows.find((r) => r.key === selected) ?? myRows[0]?.row ?? live[0] ?? null
   const listProps: ListProps = { selected: current?.key ?? null, opened, choose, renderInline: (row: Row) => <DetailPanel row={row} detail={row.business_id ? details.get(row.business_id) : undefined} actions={actions} inline /> }
 
-  // The panel follows the first row until one is chosen.
+  // The panel follows the first line until one is chosen.
   useEffect(() => {
     if (!selected && current?.business_id) loadDetail(current.business_id)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- load once per first row
   }, [current?.key, selected])
 
-  const doNextBox = (
-    <section aria-labelledby="do-next-h" className={CARD}>
-      <div className="flex items-center gap-3 px-3 py-2 border-b border-black/[0.08]">
-        <h2 id="do-next-h" className="text-xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>Do next</h2>
-        <button type="button" className={`${btnBase} ml-auto bg-ms-band text-white hover:bg-ms-band-hover`} aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
-          + Add to-do
-        </button>
-      </div>
-      {adding && (
-        <div className="bg-ms-green/40 border-b border-ms-green p-3">
-          <TodayQuickAdd
-            today={today}
-            wednesday={newsletter.wednesday}
-            onCancel={() => setAdding(false)}
-            onAdded={() => {
-              setAdding(false)
-              changed()
-            }}
-          />
-        </div>
-      )}
-      {doNext.length === 0 ? (
-        <p className="text-sm text-gray-700 px-3 py-3">Nothing to do next.</p>
-      ) : (
-        <RowList rows={doNext} label="Do next" showKind numbered extra={quick} {...listProps} />
-      )}
-    </section>
+  const addButton = (row: Row) =>
+    pinned.has(row.key) ? (
+      <span className="shrink-0 pr-3 text-xs font-semibold text-ms-green-text whitespace-nowrap">On my list</span>
+    ) : (
+      <button type="button" className="shrink-0 mr-2 inline-flex items-center text-xs font-semibold px-2.5 min-h-8 rounded-sm border border-brand-navy/30 text-brand-navy bg-white hover:bg-brand-navy hover:text-white transition-colors duration-200 ease-out whitespace-nowrap" onClick={() => pin(row)}>
+        Add to my list<span className="sr-only">: {row.title}</span>
+      </button>
+    )
+
+  const left = (
+    <div className="space-y-4">
+      <MyList
+        rows={myRows}
+        listProps={listProps}
+        busy={busy}
+        today={today}
+        onDone={done}
+        onTakeOff={unpin}
+        onReorder={reorder}
+        onTyped={(input) =>
+          addTypedTodayItem(input).then((r) => {
+            if (r.error) {
+              toast.error(r.error)
+              return false
+            }
+            toast.success('Added to your list')
+            changed()
+            return true
+          })
+        }
+      />
+      <section aria-labelledby="everything-h" className="space-y-2">
+        <h2 id="everything-h" className="text-xl font-semibold text-brand-dark px-1" style={{ fontFamily: 'var(--font-serif)' }}>Everything</h2>
+        {DROPDOWNS.map((d) => {
+          const list = d.key === 'snoozed' ? snoozedRows : live.filter((r) => r.kind === d.key)
+          return <Dropdown key={d.key} kind={d.key} label={d.label} rows={list} listProps={listProps} extra={d.key === 'snoozed' ? undefined : addButton} />
+        })}
+      </section>
+    </div>
   )
 
   const side = (
@@ -464,84 +480,217 @@ export function TodayClient({
       <header className="flex flex-wrap items-baseline gap-x-4">
         <h1 className="text-2xl sm:text-3xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>Today</h1>
         <p className="text-sm text-gray-700">
-          {doNext.length} to do next{rest.length > 0 && <>, {rest.length} can wait</>}.
+          {myRows.length} on your list, {live.length} in everything.
           {data.owed > 0 && <> £{data.owed.toLocaleString('en-GB', { maximumFractionDigits: 2 })} owed.</>}
         </p>
       </header>
-      <ResizableSplit storageKey="cc.today.split.v3" defaultPercent={60} label="Resize the list and the detail panel" first={doNextBox} second={side} />
-      <TheRest rows={rest} snoozed={snoozedRows} listProps={listProps} />
+      <ResizableSplit storageKey="cc.today.split.v4" defaultPercent={60} label="Resize the lists and the detail panel" first={left} second={side} />
       <div className="px-1"><OtherThings data={data} quiet={quiet} showQuiet={showQuiet} setShowQuiet={setShowQuiet} busy={busy} run={run} /></div>
     </div>
   )
 }
 
-/** How many lines Do next shows (Tom, 1 Dec 2026). */
-const DO_NEXT = 11
-
-const COLUMNS: { key: Kind; label: string }[] = [
-  { key: 'money_owed', label: 'Money' },
+const DROPDOWNS: { key: Kind; label: string }[] = [
+  { key: 'money_owed', label: 'Money owed' },
   { key: 'renewal', label: 'Renewals' },
   { key: 'waiting_on_you', label: 'Emails waiting' },
   { key: 'todo', label: 'Your to-dos' },
   { key: 'newsletter', label: 'Newsletter' },
-]
-const ALSO: { key: Kind; label: string }[] = [
   { key: 'club_card_lapsed', label: 'Lapsed cards' },
   { key: 'club_card', label: 'Card pages' },
   { key: 'snoozed', label: 'Snoozed' },
 ]
 
-/** Everything not in Do next: five columns showing 3 each, then lapsed cards, card pages and snoozed as links that open a list. */
-function TheRest({ rows, snoozed, listProps }: { rows: Row[]; snoozed: Row[]; listProps: ListProps }) {
-  const [all, setAll] = useState<Set<string>>(new Set())
-  const [also, setAlso] = useState<Kind | null>(null)
-  const toggle = (k: string) =>
-    setAll((s) => {
-      const n = new Set(s)
-      if (n.has(k)) n.delete(k)
-      else n.add(k)
-      return n
+/** One kind of line, folded by default; which are open is remembered in this browser. */
+function Dropdown({ kind, label, rows, listProps, extra }: { kind: Kind; label: string; rows: Row[]; listProps: ListProps; extra?: (row: Row) => React.ReactNode }) {
+  const storage = `today.dd.${kind}`
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one read of a saved preference on mount
+      if (window.localStorage.getItem(storage) === '1') setOpen(true)
+    } catch {
+      // storage blocked: folded
+    }
+  }, [storage])
+  function toggle() {
+    setOpen((o) => {
+      try {
+        window.localStorage.setItem(storage, o ? '0' : '1')
+      } catch {
+        // storage blocked
+      }
+      return !o
     })
-  const alsoRows = (k: Kind) => (k === 'snoozed' ? snoozed : rows.filter((r) => r.kind === k))
+  }
+  const late = rows.filter((r) => r.overdue).length
   return (
-    <section aria-labelledby="rest-h" className="space-y-2">
-      <h2 id="rest-h" className="text-xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>The rest</h2>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        {COLUMNS.map((c) => {
-          const list = rows.filter((r) => r.kind === c.key)
-          const open = all.has(c.key)
-          return (
-            <div key={c.key} className={cn(CARD, 'min-w-0')}>
-              <div className="flex items-center gap-2 px-3 py-2 border-b border-black/[0.08]">
-                <KindTag kind={KIND_COLOUR[c.key]}>{c.label}</KindTag>
-                <span className="ml-auto text-sm font-semibold text-brand-dark">{list.length}</span>
-              </div>
-              {list.length === 0 ? (
-                <p className="text-xs text-gray-600 px-3 py-2">Nothing here.</p>
-              ) : (
-                <RowList rows={open ? list : list.slice(0, 3)} label={c.label} compact {...listProps} />
-              )}
-              {list.length > 3 && (
-                <button type="button" className={`${linkBtn} px-3`} aria-expanded={open} onClick={() => toggle(c.key)}>
-                  {open ? 'Show 3' : `See all ${list.length}`}
-                </button>
-              )}
-            </div>
-          )
-        })}
-      </div>
-      <p className="flex flex-wrap items-center gap-x-4 text-sm">
-        {ALSO.map((a) => (
-          <button key={a.key} type="button" className={linkBtn} aria-expanded={also === a.key} onClick={() => setAlso((v) => (v === a.key ? null : a.key))}>
-            {a.label} {alsoRows(a.key).length}{also === a.key ? ' (hide)' : ''}
-          </button>
-        ))}
-      </p>
-      {also && (
-        <div className={CARD}>
-          {alsoRows(also).length === 0 ? <p className="text-sm text-gray-700 px-3 py-2">Nothing here.</p> : <RowList rows={alsoRows(also)} label={KIND_LABEL[also]} {...listProps} />}
+    <div className={cn(CARD, 'overflow-hidden')}>
+      <button type="button" aria-expanded={open} onClick={toggle} className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-brand-warm transition-colors duration-200 ease-out">
+        <span aria-hidden="true" className={cn('text-gray-500 transition-transform duration-200 ease-out', open && 'rotate-90')}>›</span>
+        <KindTag kind={KIND_COLOUR[kind]}>{label}</KindTag>
+        {late > 0 && <span className="text-xs text-ms-red-text">{late} overdue</span>}
+        <span className="ml-auto text-sm font-semibold text-brand-dark tabular-nums">{rows.length}</span>
+      </button>
+      {open && (
+        <div className="border-t border-black/[0.06]">
+          {rows.length === 0 ? <p className="text-sm text-gray-600 px-4 py-3">Nothing here.</p> : <RowList rows={rows} label={label} extra={extra} {...listProps} />}
         </div>
       )}
+    </div>
+  )
+}
+
+/** Tom's own list: his order (drag a line, or Alt+Up/Down), Done, Take off, and a box to type a new line. */
+function MyList({
+  rows,
+  listProps,
+  busy,
+  today,
+  onDone,
+  onTakeOff,
+  onReorder,
+  onTyped,
+}: {
+  rows: { pin: TodayPin; row: Row }[]
+  listProps: ListProps
+  busy: string | null
+  today: string
+  onDone: (row: Row) => void
+  onTakeOff: (key: string) => void
+  onReorder: (from: string, to: string) => void
+  onTyped: (input: { title: string; due_date: string | null; business_id: string | null }) => Promise<boolean>
+}) {
+  const [dragKey, setDragKey] = useState<string | null>(null)
+  const [overKey, setOverKey] = useState<string | null>(null)
+  const [title, setTitle] = useState('')
+  const [date, setDate] = useState('')
+  const [bizName, setBizName] = useState('')
+  const [names, setNames] = useState<{ id: string; name: string }[] | null>(null)
+  const [more, setMore] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const small = 'inline-flex items-center text-xs font-semibold px-2.5 min-h-8 rounded-sm border border-black/[0.12] bg-white text-brand-dark hover:bg-brand-warm transition-colors duration-200 ease-out disabled:opacity-50 whitespace-nowrap'
+
+  async function loadNames() {
+    if (names) return
+    setNames(await getBusinessNames())
+  }
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!title.trim()) {
+      toast.error('Type something first')
+      return
+    }
+    const biz = bizName.trim() ? names?.find((n) => n.name.toLowerCase() === bizName.trim().toLowerCase()) : null
+    if (bizName.trim() && !biz) {
+      toast.error('Choose a business from the list, or leave it empty')
+      return
+    }
+    setSaving(true)
+    const ok = await onTyped({ title, due_date: date || null, business_id: biz?.id ?? null })
+    setSaving(false)
+    if (ok) {
+      setTitle('')
+      setDate('')
+      setBizName('')
+      setMore(false)
+    }
+  }
+
+  return (
+    <section aria-labelledby="my-list-h" className="bg-white rounded-sm border-2 border-brand-navy/25 shadow-[var(--shadow-md)] overflow-hidden">
+      <div className="flex items-baseline gap-3 px-4 pt-3 pb-2">
+        <h2 id="my-list-h" className="text-2xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>My list</h2>
+        <span className="text-xs text-gray-600">Your choice, in your order. Drag to move.</span>
+      </div>
+      {rows.length === 0 ? (
+        <p className="px-4 pb-3 text-sm text-gray-700">Nothing here yet. Use Add to my list on any line below, or type one.</p>
+      ) : (
+        <ul aria-label="My list" className="border-t border-black/[0.06]">
+          {rows.map(({ row }, n) => (
+            <li
+              key={row.key}
+              draggable
+              onDragStart={(e) => {
+                setDragKey(row.key)
+                e.dataTransfer.effectAllowed = 'move'
+              }}
+              onDragOver={(e) => {
+                if (!dragKey) return
+                e.preventDefault()
+                setOverKey(row.key)
+              }}
+              onDragLeave={() => setOverKey((k) => (k === row.key ? null : k))}
+              onDrop={(e) => {
+                e.preventDefault()
+                if (dragKey) onReorder(dragKey, row.key)
+                setDragKey(null)
+                setOverKey(null)
+              }}
+              onDragEnd={() => {
+                setDragKey(null)
+                setOverKey(null)
+              }}
+              onKeyDown={(e) => {
+                if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return
+                e.preventDefault()
+                const to = rows[n + (e.key === 'ArrowUp' ? -1 : 1)]
+                if (to) onReorder(row.key, to.row.key)
+              }}
+              className={cn(
+                'flex items-center border-b border-black/[0.06] last:border-b-0 transition-colors duration-200 ease-out',
+                dragKey === row.key && 'opacity-50',
+                overKey === row.key && dragKey !== row.key && 'bg-ms-green/40',
+                row.kind === 'snoozed' && 'opacity-70',
+              )}
+            >
+              <span aria-hidden="true" title="Drag to move" className="pl-3 pr-1 cursor-grab select-none text-gray-400">⋮⋮</span>
+              <div className="min-w-0 flex-1">
+                <RowList rows={[row]} label={row.title} numberFrom={n} {...listProps} />
+              </div>
+              <div className="flex items-center gap-1 pr-3">
+                <button type="button" disabled={busy === row.key} className={small} onClick={() => onDone(row)}>
+                  Done<span className="sr-only">: {row.title}</span>
+                </button>
+                <button type="button" className={cn(small, 'text-gray-600')} onClick={() => onTakeOff(row.key)}>
+                  Take off<span className="sr-only">: {row.title}</span>
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form onSubmit={submit} className="border-t border-black/[0.06] bg-brand-warm px-4 py-3 space-y-2">
+        <div className="flex gap-2">
+          <label htmlFor="my-list-type" className="sr-only">Type a line for your list</label>
+          <input
+            id="my-list-type"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Type something to add to your list"
+            className="flex-1 min-w-0 text-sm border border-black/[0.12] rounded-sm px-3 min-h-10 bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-navy"
+          />
+          <button type="submit" disabled={saving} className={`${btnBase} bg-brand-navy text-white hover:bg-brand-navy-hover`}>{saving ? 'Adding…' : 'Add'}</button>
+        </div>
+        <button type="button" className={linkBtn} aria-expanded={more} onClick={() => { setMore((m) => !m); loadNames() }}>
+          {more ? 'Hide date and business' : 'Add a date or a business'}
+        </button>
+        {more && (
+          <div className="flex flex-wrap gap-2 items-center">
+            <label className="text-xs text-gray-700 flex items-center gap-2">
+              Date
+              <input type="date" min={today} value={date} onChange={(e) => setDate(e.target.value)} className="text-sm border border-black/[0.12] rounded-sm px-2 min-h-9 bg-white" />
+            </label>
+            <label className="text-xs text-gray-700 flex items-center gap-2 flex-1 min-w-[220px]">
+              Business
+              <input list="my-list-businesses" value={bizName} onChange={(e) => setBizName(e.target.value)} onFocus={loadNames} placeholder={names ? 'Start typing a name' : 'Loading names…'} className="flex-1 text-sm border border-black/[0.12] rounded-sm px-2 min-h-9 bg-white" />
+            </label>
+            <datalist id="my-list-businesses">
+              {(names ?? []).map((n) => <option key={n.id} value={n.name} />)}
+            </datalist>
+          </div>
+        )}
+      </form>
     </section>
   )
 }
@@ -645,7 +794,7 @@ type ListProps = {
  * list; Enter opens it (on a phone, under the row). The chosen row, or else
  * the first, is the list's one Tab stop.
  */
-function RowList({ rows, label, selected, opened, choose, renderInline, showKind = false, numbered = false, compact = false, extra }: ListProps & { rows: Row[]; label: string; showKind?: boolean; numbered?: boolean; compact?: boolean; extra?: (row: Row) => React.ReactNode }) {
+function RowList({ rows, label, selected, opened, choose, renderInline, showKind = false, numbered = false, numberFrom, compact = false, extra }: ListProps & { rows: Row[]; label: string; showKind?: boolean; numbered?: boolean; numberFrom?: number; compact?: boolean; extra?: (row: Row) => React.ReactNode }) {
   const listRef = useRef<HTMLUListElement>(null)
   const focusKey = rows.some((r) => r.key === selected) ? selected : rows[0]?.key
 
@@ -688,7 +837,7 @@ function RowList({ rows, label, selected, opened, choose, renderInline, showKind
                 on ? 'bg-ms-green/50 border-ms-band' : 'bg-white border-transparent hover:bg-brand-warm',
               )}
             >
-              {numbered && <span className="shrink-0 w-5 text-right text-sm text-gray-500 tabular-nums">{n + 1}</span>}
+              {(numbered || numberFrom !== undefined) && <span className="shrink-0 w-5 text-right text-sm text-gray-500 tabular-nums">{(numberFrom ?? 0) + n + 1}</span>}
               <span className="min-w-0 flex-1">
                 <span className="block font-semibold text-brand-dark truncate" title={r.title}>{r.title}</span>
                 <span className="block text-xs text-gray-600 truncate" title={r.detail}>
