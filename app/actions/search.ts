@@ -41,8 +41,9 @@ interface CorrespondenceSearchResult {
   id: string
   subject: string | null
   formatted_text_current: string | null
-  formatted_text_original: string | null
-  raw_text_original: string | null
+  /** Only read for entries with no formatted text (fillMissingText). */
+  formatted_text_original?: string | null
+  raw_text_original?: string | null
   entry_date: string | null
   direction: 'received' | 'sent' | null
   type: 'Email' | 'Call' | 'Meeting' | 'Email Thread' | 'Note' | null
@@ -54,6 +55,28 @@ interface CorrespondenceSearchResult {
 function hasActiveFilters(filters?: SearchFilters): boolean {
   if (!filters) return false
   return !!(filters.dateFrom || filters.dateTo || filters.direction || filters.type)
+}
+
+/**
+ * The lists show a 150-character snippet, so they fetch only formatted_text_current
+ * (1 Dec 2026: fetching every original too made the latest-50 list take over a second).
+ * The few entries with no formatted text get their original text in one small follow-up read.
+ */
+async function fillMissingText(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  rows: CorrespondenceSearchResult[]
+): Promise<CorrespondenceSearchResult[]> {
+  const missing = rows.filter((r) => !r.formatted_text_current).map((r) => r.id)
+  if (missing.length === 0) return rows
+  const { data } = await supabase
+    .from('correspondence')
+    .select('id, formatted_text_original, raw_text_original')
+    .in('id', missing)
+  const byId = new Map((data ?? []).map((d) => [d.id as string, d]))
+  return rows.map((r) => {
+    const d = byId.get(r.id)
+    return d ? { ...r, formatted_text_original: d.formatted_text_original, raw_text_original: d.raw_text_original } : r
+  })
 }
 
 function toCorrespondenceResult(c: CorrespondenceSearchResult, rank: number): SearchResult {
@@ -113,8 +136,6 @@ export async function searchAll(query: string, filters?: SearchFilters) {
       id,
       subject,
       formatted_text_current,
-      formatted_text_original,
-      raw_text_original,
       entry_date,
       direction,
       type,
@@ -142,9 +163,8 @@ export async function searchAll(query: string, filters?: SearchFilters) {
       return { error: error.message }
     }
 
-    const results = ((data ?? []) as unknown as CorrespondenceSearchResult[]).map((c) =>
-      toCorrespondenceResult(c, 2)
-    )
+    const rows = await fillMissingText(supabase, (data ?? []) as unknown as CorrespondenceSearchResult[])
+    const results = rows.map((c) => toCorrespondenceResult(c, 2))
     return { data: results }
   }
 
@@ -177,8 +197,6 @@ export async function searchAll(query: string, filters?: SearchFilters) {
       id,
       subject,
       formatted_text_current,
-      formatted_text_original,
-      raw_text_original,
       entry_date,
       direction,
       type,
@@ -229,7 +247,8 @@ export async function searchAll(query: string, filters?: SearchFilters) {
     rank: 1,
   }))
 
-  const correspondenceResults: SearchResult[] = ((correspondence ?? []) as unknown as CorrespondenceSearchResult[])
+  const correspondenceRows = await fillMissingText(supabase, (correspondence ?? []) as unknown as CorrespondenceSearchResult[])
+  const correspondenceResults: SearchResult[] = correspondenceRows
     .map(capText)
     .map((c) => toCorrespondenceResult(c, 2))
 

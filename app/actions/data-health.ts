@@ -23,11 +23,15 @@ export async function getDataHealth(): Promise<{ data?: { checks: DataHealthChec
   if (!user) return { error: 'Unauthorized' }
   const orgId = await getCurrentUserOrganizationId()
   if (!orgId) return { error: 'No organization found' }
-  const [counts, rows] = await Promise.all([
+  const read = () => Promise.all([
     supabase.from('v_data_health_counts').select('check_key, title, fixed_on, n').eq('organization_id', orgId).order('sort'),
     supabase.from('v_data_health').select('check_key, business_id, business_name, contract_id, ref_date, detail')
       .eq('organization_id', orgId).order('business_name').limit(2000),
   ])
+  let [counts, rows] = await read()
+  // The checks take under a second, but can hit the 8s limit while the database is busy
+  // (backups, the morning routine): try once more before showing an error (1 Dec 2026).
+  if (counts.error?.code === '57014' || rows.error?.code === '57014') [counts, rows] = await read()
   if (counts.error) return { error: counts.error.message }
   if (rows.error) return { error: rows.error.message }
   return { data: { checks: (counts.data ?? []) as DataHealthCheck[], rows: (rows.data ?? []) as DataHealthRow[] } }
