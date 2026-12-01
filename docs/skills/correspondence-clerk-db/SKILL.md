@@ -17,7 +17,9 @@ description: >
 Correspondence Clerk (https://correspondenceclerk.com) holds The Chiswick Calendar's businesses,
 deals, contacts, every forwarded/BCC'd/swept email (including Tom's sent mail from tom@ and info@),
 QuickBooks invoices, Club Card pages,
-newsletter mentions, news articles, to-dos and the routines' drafts.
+newsletter mentions, news articles, to-dos and the routines' drafts. Since 30 Nov 2026 it also
+holds reader emails to info@ (Club Card holders and other readers, not businesses) and the Sipsmith
+gin tour codes: see "Reader emails and gin tour codes" below.
 
 - **Project ID:** `ayoiibrzkllerrwbhvda` (Supabase MCP, `execute_sql`). Load the Supabase MCP tools first if they aren't loaded.
 - **Read only.** Never INSERT, UPDATE or DELETE unless Tom asks for that specific change in this chat. Say what you would change and wait for his yes.
@@ -138,8 +140,11 @@ These arrive one by one in Stage 17b. Until then, if a question depends on them,
 in Correspondence Clerk yet, and offer what is there (for example emails that mention it) clearly
 labelled as that, not as the answer:
 
-- **Freebie reader entries and Eventbrite** ticket sales or attendees (entries go to the info@
-  mailbox). Which businesses have *had* a Freebie, and when, is known: the dossier's
+- **Freebie reader entries before 30 Nov 2026, and Eventbrite** ticket sales or attendees. Since
+  30 Nov 2026 entries emailed to info@ by readers are recorded in `reader_mail` (category
+  `freebie_entry`, status `filed`), but only from addresses that aren't a contact, and only by
+  subject keywords, so a count is "entries the morning sweep recognised", not the official tally.
+  Which businesses have *had* a Freebie, and when, is known: the dossier's
   `newsletter.freebies`, or the query below. Freebies before the newsletter archive (May 2024),
   or not linked to a business, aren't counted.
 - **Sent email before 4 Jun 2026**, and sent mail to personal-provider addresses (Gmail, Hotmail and so on) that
@@ -252,6 +257,38 @@ WHERE merged_into IS NULL AND coalesce(status,'') <> 'Not a business' GROUP BY 1
 SELECT bucket, count(*) FROM v_outreach_next GROUP BY 1 ORDER BY 2 DESC;
 ```
 
+## Reader emails and gin tour codes (since 30 Nov 2026)
+
+Readers (Club Card holders and the public, not businesses) write to info@. Each weekday morning the
+daily desk routine passes info@'s new mail to `record_info_mail()`, which sorts readers by fixed
+keyword rules (no AI) into `reader_mail` (one row per email). A reader is a personal-address
+sender (Gmail, Hotmail and so on) who is not a contact, or a website contact form. Categories:
+`gin_voucher`, `lost_card` (both answered from Tom's templates in `resources`, matched by
+`trigger_key`), `card_not_arrived`, `card_digital` (Apple/Google Wallet, app) and `reader_other`
+(always go to Tom), `freebie_entry` (filed quietly). Status: `queued` (reply text ready), `drafted`
+(the routine put a draft in tom@'s Drafts; Tom sends it himself), `sent` (the sent-mail sweep saw
+the reply), `needs_you`, `done`, `dismissed`, `filed`. Nothing is ever sent automatically. The app
+page is **Gin vouchers and reader emails** (`/gin-vouchers`, in the user menu); the desk email
+shows "Reader replies drafted", "Reader emails needing you" and a warning under 20 unused codes.
+
+`gin_vouchers` holds the 1,044 Sipsmith tour codes from the old Google Sheet: `code`, `sheet_row`,
+`member_name`, `email`, `requested_on`, `issued_on`, `tickets`, `status` (`unused`, `reserved` =
+put in a draft but not yet seen sent, `issued`, `void`), `note`. Codes are handed out from
+`sheet_row` 1025 upwards; the 10 unused codes below row 1025 sat in blank rows mid-sheet and go
+last. Repeat requests from the same address are allowed.
+
+```sql
+-- codes left, and who has had one
+SELECT status, count(*) FROM gin_vouchers GROUP BY status;
+SELECT code, status, member_name, issued_on, requested_on FROM gin_vouchers
+WHERE email ILIKE '%name@example.com%' ORDER BY sheet_row;
+-- reader emails waiting for Tom, newest first
+SELECT received_at::date, category, from_name, from_email, subject, note, web_link
+FROM reader_mail WHERE status = 'needs_you' ORDER BY received_at DESC LIMIT 20;
+```
+
+Change nothing here unless Tom asks: issuing, releasing or voiding a code is done on the app page.
+
 ## Step 2: answer from what came back
 
 - **The deal is in `contracts`, never on `businesses`.** `businesses.is_club_card`, `is_advertiser`,
@@ -303,7 +340,8 @@ Current objects worth knowing (all in `public`):
 | `v_sent_mail_to_review` | sent email held for review: recipient, name, number of emails, last sent, subjects (Data health check `sent_mail_to_review`) |
 | `company_records` / `company_candidates` | Companies House tables, kept but unused since 18 Nov 2026 (matching retired; the dossier and Data health no longer read them; contents untrusted) |
 | `ad_placements` / `ad_reports` / `ad_email_links` | Ad placements and stats read from Dawn's and James's emails, each with its source email (`source_entry_id`); `ad_email_links` = which advertiser an ad email is about (pending ones wait on Data health) |
-| `mail_scan` | every Outlook message the daily desk routine looked at, with what it did (`disposition`: backfilled, linked, ignored_noise, unmatched, new_business) and `note`; `direction` received or sent |
+| `mail_scan` | every Outlook message the daily desk routine looked at, with what it did (`disposition`: backfilled, linked, ignored_noise, unmatched, new_business, reader) and `note`; `direction` received or sent |
+| `reader_mail` / `gin_vouchers` | reader emails to info@ and the gin tour codes (see "Reader emails and gin tour codes") |
 | `v_qbo_customers_to_match` | QuickBooks customers with invoices but no business yet: customer, email, invoice count, total, last invoice date, open balance, and a suggested business with why (same name, email, domain or similar name; a guess). Tom matches them on Data health. Their invoices are still found with `search_everything` kind `invoice` |
 | `contract_invoices` | which QuickBooks invoices a contract covers (a past contract can cover several monthly invoices) |
 | `v_system_alarm` | every scheduled job and routine: last good run, when due, `missed`, a plain `line` (weekday routines are never due at weekends) |

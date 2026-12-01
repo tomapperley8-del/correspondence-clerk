@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import type { User } from '@supabase/supabase-js'
-import { getNavData } from '@/app/actions/organizations'
+import type { NavData } from '@/app/actions/organizations'
 
 type Organization = {
   id: string
@@ -32,7 +32,9 @@ export function Navigation() {
   const navFetchedAt = useRef(0)
 
   async function loadNavData() {
-    const nav = await getNavData()
+    const res = await fetch('/api/nav', { cache: 'no-store' })
+    if (!res.ok) return
+    const nav = (await res.json()) as NavData
     setDisplayName(nav.displayName)
     setOverdueCount(nav.overdueCount)
     setInboundCount(nav.inboundCount)
@@ -57,10 +59,13 @@ export function Navigation() {
 
     init()
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
       const currentUser = session?.user ?? null
       setUser(currentUser)
+      // init() above has just counted; a token refresh changes nothing worth recounting
+      if (event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') return
       if (currentUser) {
+        navFetchedAt.current = Date.now()
         await loadNavData()
       } else {
         setOrganization(null)
@@ -75,10 +80,10 @@ export function Navigation() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Refresh the badges on navigation, at most once per 10s
+  // Refresh the badges on navigation, at most once a minute (a save recounts straight away, below)
   // Also close the Daily Briefing slide-out when navigating to the dedicated page
   useEffect(() => {
-    if (user && Date.now() - navFetchedAt.current > 10_000) {
+    if (user && Date.now() - navFetchedAt.current > 60_000) {
       navFetchedAt.current = Date.now()
       loadNavData()
     }
