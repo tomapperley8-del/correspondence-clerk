@@ -5,7 +5,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { AttentionRow } from '@/app/actions/attention'
-import type { TodayItem } from '@/lib/today'
+import { hideFingerprint, type TodayItem } from '@/lib/today'
 
 type ManualTask = {
   id: string
@@ -25,7 +25,7 @@ export async function getTodayDate(supabase: SupabaseClient): Promise<string> {
 }
 
 export async function loadTodayCore(supabase: SupabaseClient, orgId: string) {
-  const [today, rowsRes, tasksRes] = await Promise.all([
+  const [today, rowsRes, tasksRes, hiddenRes] = await Promise.all([
     getTodayDate(supabase),
     supabase.from('v_business_attention').select('*').eq('organization_id', orgId),
     supabase
@@ -35,12 +35,17 @@ export async function loadTodayCore(supabase: SupabaseClient, orgId: string) {
       .eq('status', 'open')
       .eq('source', 'manual')
       .order('due_date', { ascending: true, nullsFirst: false }),
+    // Lines Tom marked not relevant (1 Dec 2026); none if the table is not there yet.
+    supabase.from('today_hidden').select('item_key, fingerprint').eq('organization_id', orgId),
   ])
   if (rowsRes.error) throw new Error(rowsRes.error.message)
   if (tasksRes.error) throw new Error(tasksRes.error.message)
   const rows = (rowsRes.data ?? []) as AttentionRow[]
   const tasks = (tasksRes.data ?? []) as ManualTask[]
-  return { today, rows, tasks, items: buildTodayItems(rows, tasks) }
+  const hiddenAt = new Map(((hiddenRes.error ? [] : hiddenRes.data) ?? []).map((h) => [h.item_key as string, h.fingerprint as string]))
+  const all = buildTodayItems(rows, tasks)
+  const isHidden = (i: TodayItem) => hiddenAt.get(i.key) === hideFingerprint(i)
+  return { today, rows, tasks, items: all.filter((i) => !isHidden(i)), hidden: all.filter(isHidden) }
 }
 
 export function buildTodayItems(rows: AttentionRow[], tasks: ManualTask[]): TodayItem[] {

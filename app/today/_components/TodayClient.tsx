@@ -18,8 +18,8 @@ import {
   type CalendarItem, type NewsletterItem,
 } from '@/app/actions/calendar'
 import { CALENDAR_KINDS, type CalendarKind } from '@/lib/calendar'
-import { REASON_LABEL, addDays, ageWords, daysFrom, isOverdue, todayOrder, type TodayItem, type TodayReason } from '@/lib/today'
-import { pinTodayItem, unpinTodayItems, reorderTodayPins, addTypedTodayItem, type TodayPin } from '@/app/actions/today-pins'
+import { REASON_LABEL, addDays, ageWords, daysFrom, hideFingerprint, isOverdue, todayOrder, type TodayItem, type TodayReason } from '@/lib/today'
+import { pinTodayItem, unpinTodayItems, reorderTodayPins, addTypedTodayItem, hideTodayItem, unhideTodayItem, type TodayPin } from '@/app/actions/today-pins'
 import { TodayCalendar, CALENDAR_CHANGED } from './TodayCalendar'
 import { addToNewsletter } from '@/components/ForNewsletterButton'
 import { ActionMenu, type MenuItem } from '@/components/ui/action-menu'
@@ -218,6 +218,13 @@ export function TodayClient({
   const [showQuiet, setShowQuiet] = useState(false)
   /** My list (Tom, 1 Dec): his pins, in his order; changed here first, then saved. */
   const [myPins, setMyPins] = useState<TodayPin[]>(pins)
+  // A typed line is saved on the server and comes back with the refreshed page: take the
+  // fresh pins as soon as they arrive, so it shows without reloading (Tom, 1 Dec).
+  const [shownPins, setShownPins] = useState(pins)
+  if (pins !== shownPins) {
+    setShownPins(pins)
+    setMyPins(pins)
+  }
   const { today } = data
 
   // Rows cleared here stay hidden until fresh data arrives, which leaves them
@@ -421,6 +428,71 @@ export function TodayClient({
       </button>
     )
 
+  /** Not relevant / Delete on every line (Tom, 1 Dec): each kind clears itself the proper way. */
+  function notRelevant(row: Row) {
+    const i = row.item
+    if (row.nl) {
+      removeNewsletter(row, row.nl)
+      return
+    }
+    if (!i) return
+    if (i.reason === 'todo') {
+      if (i.todo_kind === 'task' && i.ref_id) remove(row, i.ref_id)
+      else if (i.ref_id) run(i.key, () => clearFollowUpFlag(i.ref_id!), 'Flag cleared')
+      return
+    }
+    if (i.reason === 'waiting_on_you') {
+      run(i.key, () => dismissWaitingReplies(i.business_id!), `${i.business_name}: no reply needed`)
+      return
+    }
+    // Money, renewals, lapsed cards, card pages: hidden until the line changes.
+    setBusy(row.key)
+    startTransition(async () => {
+      const result = await hideTodayItem(i.key, hideFingerprint(i), row.title)
+      setBusy(null)
+      if (result.error) {
+        toast.error(result.error)
+        return
+      }
+      setGone((prev) => new Set(prev).add(row.key))
+      setMyPins((ps) => ps.filter((p) => p.item_key !== row.key))
+      toast.undo(`Hidden until it changes: ${row.title}`, async () => {
+        const back = await unhideTodayItem(i.key)
+        if (back.error) toast.error(back.error)
+        else {
+          toast.success('Put back')
+          setGone((prev) => {
+            const next = new Set(prev)
+            next.delete(row.key)
+            return next
+          })
+          changed()
+        }
+      })
+      changed()
+    })
+  }
+  const deletes = (row: Row) => !!row.nl || (row.item?.reason === 'todo' && row.item.todo_kind === 'task')
+  const lineButtons = (row: Row) => (
+    <div className="flex items-center gap-1 shrink-0">
+      <button type="button" disabled={busy === row.key} onClick={() => notRelevant(row)}
+        className="inline-flex items-center text-xs font-semibold px-2.5 min-h-8 rounded-sm text-gray-600 hover:text-brand-dark hover:bg-brand-warm transition-colors duration-200 ease-out disabled:opacity-50 whitespace-nowrap">
+        {deletes(row) ? 'Delete' : row.item?.reason === 'waiting_on_you' ? 'No reply needed' : 'Not relevant'}<span className="sr-only">: {row.title}</span>
+      </button>
+      {addButton(row)}
+    </div>
+  )
+  const hiddenRows = data.hidden.map((i) => itemRow(i, today)).filter((r) => !gone.has(`unhidden:${r.key}`))
+  const putBack = (row: Row) => (
+    <button type="button" disabled={busy === row.key} className="shrink-0 mr-2 inline-flex items-center text-xs font-semibold px-2.5 min-h-8 rounded-sm border border-black/[0.12] bg-white text-brand-dark hover:bg-brand-warm disabled:opacity-50 whitespace-nowrap"
+      onClick={() => {
+        setGone((prev) => new Set(prev).add(`unhidden:${row.key}`))
+        run(row.key, () => unhideTodayItem(row.key), `Put back: ${row.title}`, false)
+      }}>
+      Put back<span className="sr-only">: {row.title}</span>
+    </button>
+  )
+
   const left = (
     <div className="space-y-4">
       <MyList
@@ -447,8 +519,9 @@ export function TodayClient({
         <h2 id="everything-h" className="text-xl font-semibold text-brand-dark px-1" style={{ fontFamily: 'var(--font-serif)' }}>Everything</h2>
         {DROPDOWNS.map((d) => {
           const list = d.key === 'snoozed' ? snoozedRows : live.filter((r) => r.kind === d.key)
-          return <Dropdown key={d.key} kind={d.key} label={d.label} rows={list} listProps={listProps} extra={d.key === 'snoozed' ? undefined : addButton} />
+          return <Dropdown key={d.key} kind={d.key} label={d.label} rows={list} listProps={listProps} extra={d.key === 'snoozed' ? undefined : lineButtons} />
         })}
+        <Dropdown kind="snoozed" storeAs="hidden" label="Not relevant (hidden)" rows={hiddenRows} listProps={listProps} extra={putBack} />
       </section>
     </div>
   )
@@ -502,8 +575,8 @@ const DROPDOWNS: { key: Kind; label: string }[] = [
 ]
 
 /** One kind of line, folded by default; which are open is remembered in this browser. */
-function Dropdown({ kind, label, rows, listProps, extra }: { kind: Kind; label: string; rows: Row[]; listProps: ListProps; extra?: (row: Row) => React.ReactNode }) {
-  const storage = `today.dd.${kind}`
+function Dropdown({ kind, storeAs, label, rows, listProps, extra }: { kind: Kind; storeAs?: string; label: string; rows: Row[]; listProps: ListProps; extra?: (row: Row) => React.ReactNode }) {
+  const storage = `today.dd.${storeAs ?? kind}`
   const [open, setOpen] = useState(false)
   useEffect(() => {
     try {

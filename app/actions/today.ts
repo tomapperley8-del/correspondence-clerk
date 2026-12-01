@@ -35,6 +35,8 @@ export type TodayData = {
   quiet: QuietReminder[]
   /** Reader emails to info@ (30 Nov 2026): waiting for Tom, and replies drafted in tom@'s Drafts not yet seen sent. */
   readers: { needsYou: number; drafted: number }
+  /** Lines Tom marked not relevant, until they change (today_hidden). */
+  hidden: TodayItem[]
 }
 
 const one = <T,>(v: T | T[] | null): T | null => (Array.isArray(v) ? v[0] ?? null : v)
@@ -78,7 +80,7 @@ export async function getTodayData(): Promise<{ data?: TodayData; error?: string
   } catch (e) {
     return { error: e instanceof Error ? e.message : 'Could not load' }
   }
-  const { today, rows, items } = core
+  const { today, rows, items, hidden } = core
   const draftsSince = new Date(Date.now() - 14 * 86_400_000).toISOString()
 
   const [leadsRes, draftsRes, quietRes, toMatchRes, readersYouRes, readersDraftRes] = await Promise.all([
@@ -131,6 +133,7 @@ export async function getTodayData(): Promise<{ data?: TodayData; error?: string
       draftsReady: draftsRes.count ?? 0,
       clubCardToMatch: toMatchRes.count ?? 0,
       quiet,
+      hidden,
       readers: { needsYou: readersYouRes.count ?? 0, drafted: readersDraftRes.count ?? 0 },
     },
   }
