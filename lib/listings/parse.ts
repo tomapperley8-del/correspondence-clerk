@@ -20,6 +20,8 @@ export type EntryRow = {
   direction: string | null
   business_id: string | null
   raw_text_original: string | null
+  /** The newest message only (quoted chain removed). Used to spot event emails. */
+  formatted_text_current?: string | null
 }
 
 export type ParsedRequest = {
@@ -37,6 +39,8 @@ export type ParsedRequest = {
   cleo_note: string | null
   told_at: string | null
   event_links: string[]
+  /** For an ordinary email about an event: the event's date read from its text (ISO, London noon). */
+  event_date: string | null
 }
 
 export type EventLink = { url: string; slug: string; date: string | null }
@@ -186,6 +190,48 @@ function originalSender(raw: string): { name: string | null; email: string | nul
   return { name: null, email: null, sentAt: null }
 }
 
+
+// Ordinary emails about an event (1 Dec 2026). A business writing in about its own event, with a
+// date and something asking for it to be listed or promoted, is a listing request even if it never
+// went through the form or to Cleo. ML Interior Design's 12 Dec workshop went unlisted that way.
+const EVENT_WORDS = /\b(events?|workshops?|launch|party|market|carols?|screenings?|talks?|exhibitions?|festival|fair|supper club|panto(mime)?|open (day|evening|studios?)|tastings?|celebrations?|drop[- ]in|gigs?|concerts?|wreaths?|santa|grotto)\b/i
+const PROMO_WORDS = /\b(list(ed|ing)?|what'?s on|promot(e|ing)|advertis(e|ing)|feature|newsletter|publici[sz]e|spread the word|your readers|share|rsvp|tickets?|join us|book (now|your|in))\b/i
+const NOT_EVENT_SUBJECT = /invoice|receipt|payment|thank you for your message|in today'?s chiswick calendar|you'?re in our newsletter|automatic reply|out of office/i
+const NEWSLETTER_MARKS = /unsubscribe|view (this )?(email )?in (your )?browser|press release|for immediate release|embargo/i
+const MONTH_RE = 'jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec'
+
+/** Every day-and-month the text mentions ("12th December", "Sun 6 Dec", "December 12", "18/12"), as the next such date on or after `from`. */
+export function datesMentioned(text: string, fromIso: string): string[] {
+  const from = new Date(fromIso)
+  const fromDay = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate())
+  const out: string[] = []
+  const add = (d: number, m: number, y: number | null) => {
+    if (!m || m > 12 || !d || d > 31) return
+    let year = y ?? from.getUTCFullYear()
+    if (y && y < 100) year = 2000 + y
+    let t = Date.UTC(year, m - 1, d)
+    if (!y && t < fromDay) t = Date.UTC(year + 1, m - 1, d)
+    if (t < fromDay || t - fromDay > 200 * 86400000) return
+    const iso = londonToIso(new Date(t).getUTCFullYear(), m, d)
+    if (iso && !out.includes(iso)) out.push(iso)
+  }
+  const dm = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_RE})[a-z]*\\.?(?:,?\\s+(\\d{4}))?`, 'gi')
+  for (const m of text.matchAll(dm)) add(+m[1], MONTHS[m[2].toLowerCase()], m[3] ? +m[3] : null)
+  const md = new RegExp(`\\b(${MONTH_RE})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s+(\\d{4}))?`, 'gi')
+  for (const m of text.matchAll(md)) add(+m[2], MONTHS[m[1].toLowerCase()], m[3] ? +m[3] : null)
+  for (const m of text.matchAll(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/g)) add(+m[1], +m[2], m[3] ? +m[3] : null)
+  return out.sort()
+}
+
+/** The event's date if this received email is a business telling us about an event to list; else null. */
+export function eventEmailDate(subject: string, newest: string, raw: string, sentIso: string): string | null {
+  const s = cleanSubject(subject)
+  if (!s || NOT_EVENT_SUBJECT.test(s) || NEWSLETTER_MARKS.test(raw)) return null
+  const text = `${s}\n${newest}`
+  if (!EVENT_WORDS.test(text) || !PROMO_WORDS.test(text)) return null
+  return datesMentioned(newest, sentIso)[0] ?? datesMentioned(s, sentIso)[0] ?? null
+}
+
 const minIso = (a: string | null, b: string | null) => (!a ? b : !b ? a : a < b ? a : b)
 
 /**
@@ -210,7 +256,11 @@ export function parseRequests(entries: EntryRow[]): ParsedRequest[] {
 
     // An email from Cleo or to her that isn't about a listing (a rota, a question) has no form
     // and no event link; leave those out.
-    if (!form && !(fromCleo && (eventLinks(raw).length > 0 || /list|what'?s on|event/i.test(h.subject ?? '')))) {
+    // An ordinary email from a business about its own event (not the form, not via Cleo).
+    const eventDate = !form && !fromCleo && !toCleo && e.direction === 'received' && e.business_id
+      ? eventEmailDate(h.subject ?? '', e.formatted_text_current ?? raw.slice(bodyStart, qStart), raw, e.entry_date)
+      : null
+    if (!form && !eventDate && !(fromCleo && (eventLinks(raw).length > 0 || /list|what'?s on|event/i.test(h.subject ?? '')))) {
       if (!toCleo) continue
     }
 
@@ -222,7 +272,7 @@ export function parseRequests(entries: EntryRow[]): ParsedRequest[] {
       req = byKey.get(key) ?? {
         request_key: key, source: 'form', title: form.title, requester_name: form.name, requester_email: email,
         event_when: form.when, entry_ids: [], entry_business_ids: [], asked_at: null, sent_to_cleo_at: null,
-        cleo_replied_at: null, cleo_note: null, told_at: null, event_links: [],
+        cleo_replied_at: null, cleo_note: null, told_at: null, event_links: [], event_date: null,
       }
       // The form's own send time: the quoted Sent: line above it, or this entry if it is the form.
       const formSent = form.at > qStart ? quotedSentAt(raw, form.at, qStart) : null
@@ -236,10 +286,14 @@ export function parseRequests(entries: EntryRow[]): ParsedRequest[] {
       req = byKey.get(key) ?? {
         request_key: key, source: 'email', title: subject, requester_name: orig.name, requester_email: orig.email,
         event_when: null, entry_ids: [], entry_business_ids: [], asked_at: null, sent_to_cleo_at: null,
-        cleo_replied_at: null, cleo_note: null, told_at: null, event_links: [],
+        cleo_replied_at: null, cleo_note: null, told_at: null, event_links: [], event_date: null,
       }
       if (!req.requester_email && orig.email) { req.requester_email = orig.email; req.requester_name = orig.name }
       req.asked_at = minIso(req.asked_at, orig.sentAt)
+      if (eventDate) {
+        req.event_date = minIso(req.event_date, eventDate)
+        req.asked_at = minIso(req.asked_at, e.entry_date)
+      }
     }
 
     if (!req.entry_ids.includes(e.id)) req.entry_ids.push(e.id)
@@ -291,6 +345,7 @@ function mergeRepeats(reqs: ParsedRequest[]): ParsedRequest[] {
     twin.sent_to_cleo_at = minIso(twin.sent_to_cleo_at, r.sent_to_cleo_at)
     twin.cleo_replied_at = minIso(twin.cleo_replied_at, r.cleo_replied_at)
     twin.told_at = minIso(twin.told_at, r.told_at)
+    twin.event_date = minIso(twin.event_date, r.event_date)
     if (!twin.cleo_note || (r.cleo_note && eventLinks(r.cleo_note).length > 0 && eventLinks(twin.cleo_note).length === 0)) twin.cleo_note = r.cleo_note ?? twin.cleo_note
   }
   return out
