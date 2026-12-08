@@ -3,11 +3,12 @@
 import { createClient } from '@/lib/supabase/server'
 import { getCurrentUserOrganizationId } from '@/lib/auth-helpers'
 import { createTask } from '@/app/actions/tasks'
+import { clearFollowUpFlag } from '@/app/actions/today'
 
 // "My list" on Today (Tom, 1 Dec 2026): lines Tom copies from the dropdowns, in his order.
 // A pin is the line's key (see migration 20261201_001_today_pins); the line is worked out live.
 
-export type TodayPin = { item_key: string; position: number; label: string | null }
+export type TodayPin = { item_key: string; position: number; label: string | null; done_on?: string | null }
 
 async function ctx() {
   const supabase = await createClient()
@@ -18,10 +19,26 @@ async function ctx() {
   return { supabase, orgId }
 }
 
-/** The pins in Tom's order. Empty (not an error) until the table exists. */
-export async function getTodayPins(): Promise<TodayPin[]> {
+/**
+ * The pins in Tom's order. Empty (not an error) until the table exists. Lines ticked before
+ * `today` are cleared here (a ticked line stays struck through for the rest of its day, 8 Dec).
+ * Works before migration 20261208_001 too (no done_on: ticked lines just go).
+ */
+export async function getTodayPins(today?: string): Promise<TodayPin[]> {
   const c = await ctx()
   if ('error' in c) return []
+  const withDone = await c.supabase
+    .from('today_pins')
+    .select('item_key, position, label, done_on')
+    .eq('organization_id', c.orgId)
+    .order('position')
+  if (!withDone.error) {
+    const pins = (withDone.data ?? []) as TodayPin[]
+    if (!today) return pins
+    const old = pins.filter((p) => p.done_on && p.done_on < today).map((p) => p.item_key)
+    if (old.length) await c.supabase.from('today_pins').delete().eq('organization_id', c.orgId).in('item_key', old)
+    return pins.filter((p) => !old.includes(p.item_key))
+  }
   const { data, error } = await c.supabase
     .from('today_pins')
     .select('item_key, position, label')
@@ -29,6 +46,135 @@ export async function getTodayPins(): Promise<TodayPin[]> {
     .order('position')
   if (error) return []
   return (data ?? []) as TodayPin[]
+}
+
+// ---- My list as a document (Tom, 8 Dec 2026) -------------------------------------------------
+// Every save here is small and does not reload the page: the list on screen already shows the
+// change. Text is always Tom's own, saved exactly as typed (Hard Rule 1).
+
+/** A new typed line at a given place: an ordinary hand-written to-do, pinned there. */
+export async function addMyListLine(input: { title: string; position: number; due_date?: string | null; business_id?: string | null }): Promise<{ key?: string; taskId?: string; error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { data, error } = await c.supabase
+    .from('tasks')
+    .insert({
+      title: input.title,
+      due_date: input.due_date || null,
+      business_id: input.business_id || null,
+      category: 'work',
+      type: 'task',
+      status: 'open',
+      is_priority: false,
+      source: 'manual',
+      organization_id: c.orgId,
+      position: 0,
+    })
+    .select('id')
+    .single()
+  if (error || !data) return { error: error?.message ?? 'Not added' }
+  const key = `task:${data.id}`
+  const pinned = await c.supabase
+    .from('today_pins')
+    .insert({ organization_id: c.orgId, item_key: key, label: input.title, position: input.position })
+  if (pinned.error) return { error: pinned.error.message }
+  return { key, taskId: data.id as string }
+}
+
+/** A heading line (Tom's own words), at a given place. */
+export async function addMyListHeading(text: string, position: number): Promise<{ key?: string; error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const key = `heading:${crypto.randomUUID()}`
+  const { error } = await c.supabase.from('today_pins').insert({ organization_id: c.orgId, item_key: key, label: text, position })
+  return error ? { error: error.message } : { key }
+}
+
+/** Save a typed line's words as Tom typed them (a to-do's title, or a heading's text). */
+export async function saveMyListText(key: string, text: string): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  if (key.startsWith('task:')) {
+    if (!text.trim()) return {}
+    const { error } = await c.supabase.from('tasks').update({ title: text }).eq('id', key.slice(5)).eq('organization_id', c.orgId)
+    if (error) return { error: error.message }
+  }
+  const { error } = await c.supabase.from('today_pins').update({ label: text }).eq('organization_id', c.orgId).eq('item_key', key)
+  return error ? { error: error.message } : {}
+}
+
+/** A typed line's date (null clears it). */
+export async function setMyListDate(taskId: string, date: string | null): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { error } = await c.supabase.from('tasks').update({ due_date: date }).eq('id', taskId).eq('organization_id', c.orgId)
+  return error ? { error: error.message } : {}
+}
+
+/** A typed line's business (null takes it off). */
+export async function setMyListBusiness(taskId: string, businessId: string | null): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { error } = await c.supabase.from('tasks').update({ business_id: businessId }).eq('id', taskId).eq('organization_id', c.orgId)
+  return error ? { error: error.message } : {}
+}
+
+/**
+ * Tick or untick a line. A to-do is marked done (or open again); a flagged email's flag is
+ * cleared; any other line just stays struck through on My list until tomorrow.
+ */
+export async function setMyListDone(input: { key: string; done: boolean; today: string }): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const [kind, id] = [input.key.split(':')[0], input.key.slice(input.key.indexOf(':') + 1)]
+  if (kind === 'task') {
+    const { error } = await c.supabase
+      .from('tasks')
+      .update({ status: input.done ? 'done' : 'open', completed_at: input.done ? new Date().toISOString() : null })
+      .eq('id', id)
+      .eq('organization_id', c.orgId)
+    if (error) return { error: error.message }
+  } else if (kind === 'flag' && input.done) {
+    const r = await clearFollowUpFlag(id)
+    if (r.error) return { error: r.error }
+  }
+  const { error } = await c.supabase
+    .from('today_pins')
+    .update({ done_on: input.done ? input.today : null })
+    .eq('organization_id', c.orgId)
+    .eq('item_key', input.key)
+  // Before migration 20261208_001 there is no done_on: the tick still counts, the line just goes.
+  if (error && !/done_on/.test(error.message)) return { error: error.message }
+  return {}
+}
+
+/** Move one line to a new place (between its new neighbours). */
+export async function moveMyListLine(key: string, position: number): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { error } = await c.supabase.from('today_pins').update({ position }).eq('organization_id', c.orgId).eq('item_key', key)
+  return error ? { error: error.message } : {}
+}
+
+/** Notes Tom types under lines the app made, by line key. Empty until the table exists. */
+export async function getTodayNotes(): Promise<Record<string, string>> {
+  const c = await ctx()
+  if ('error' in c) return {}
+  const { data, error } = await c.supabase.from('today_notes').select('item_key, note').eq('organization_id', c.orgId)
+  if (error) return {}
+  return Object.fromEntries((data ?? []).map((n) => [n.item_key as string, n.note as string]))
+}
+
+/** Save (or, when empty, remove) the note under a line. */
+export async function saveTodayNote(itemKey: string, note: string): Promise<{ error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const q = note.trim()
+    ? c.supabase.from('today_notes').upsert({ organization_id: c.orgId, item_key: itemKey, note, updated_at: new Date().toISOString() }, { onConflict: 'organization_id,item_key' })
+    : c.supabase.from('today_notes').delete().eq('organization_id', c.orgId).eq('item_key', itemKey)
+  const { error } = await q
+  if (error) return { error: /today_notes/.test(error.message) ? 'Notes need a database update first (ask Claude to apply it)' : error.message }
+  return {}
 }
 
 /** Copy a line to the bottom of My list. */

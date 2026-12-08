@@ -84,6 +84,42 @@ export interface DeskEmailInput {
   tabs?: DeskTabs
   /** Reader emails to info@ (reader_mail) and the gin code stock (gin_vouchers). */
   readers?: ReaderDesk
+  /** What's On requests whose event is in the next 14 days and isn't listed yet (v_listing_requests). */
+  eventsSoon?: EventSoonLine[]
+  /** Mondays only: wrote in the last 14 days, nothing sent back, not already on Today (v_unanswered_recent). */
+  unanswered?: UnansweredLine[]
+}
+
+export interface EventSoonLine { who: string; title: string; event_date: string; status: string }
+export interface UnansweredLine { business: string; subject: string | null; days_waiting: number }
+
+const LISTING_STATUS: Record<string, string> = {
+  not_sent: 'not sent to Cleo yet',
+  with_cleo: 'with Cleo, no reply',
+  cleo_replied: 'Cleo replied, not on the website',
+  possible: 'maybe on the website, check it',
+}
+
+/** The two safety nets added 1 Dec 2026, after an emailed event and its sender were missed. */
+export function safetyNetSections(eventsSoon: EventSoonLine[] = [], unanswered: UnansweredLine[] = []): Section[] {
+  const out: Section[] = []
+  if (eventsSoon.length > 0) {
+    out.push({
+      heading: `Events in the next 14 days that aren't listed yet (${eventsSoon.length})`,
+      items: eventsSoon.map((e) => {
+        const d = `${e.event_date.slice(8, 10)}/${e.event_date.slice(5, 7)}`
+        return `${e.who}: ${e.title} · ${d} · ${LISTING_STATUS[e.status] ?? e.status}`
+      }),
+    })
+  }
+  if (unanswered.length > 0) {
+    const limit = 30
+    const items = unanswered.slice(0, limit).map((u) =>
+      `${u.business}${u.subject ? ` · ${u.subject.replace(/^((fw|fwd|re)\s*:\s*)+/i, '').slice(0, 70)}` : ''} · ${u.days_waiting}d`)
+    if (unanswered.length > limit) items.push(`and ${unanswered.length - limit} more`)
+    out.push({ heading: `Monday check: wrote in the last 2 weeks, nothing sent back (${unanswered.length})`, items })
+  }
+  return out
 }
 
 export interface ReaderLine { who: string; subject: string | null; category: string; note?: string | null }
@@ -258,7 +294,7 @@ function pick(lines: DeskLine[], section: number, limit: number, lead?: string):
 }
 
 export function buildDeskEmail(input: DeskEmailInput): { subject: string; html: string; text: string } {
-  const { now, lines, brief, health, closed, system = [], pipeline, drafts = [], skippedCount = 0, gaps = [], today, tabs, readers } = input
+  const { now, lines, brief, health, closed, system = [], pipeline, drafts = [], skippedCount = 0, gaps = [], today, tabs, readers, eventsSoon, unanswered } = input
 
   const sections: Section[] = []
   const add = (s: Section | null) => { if (s) sections.push(s) }
@@ -280,6 +316,9 @@ export function buildDeskEmail(input: DeskEmailInput): { subject: string; html: 
 
   // Reader emails to info@: template replies ready in tom@'s Drafts, the ones that need Tom, gin stock.
   if (readers) sections.push(...readerSections(readers))
+
+  // Events about to happen with no listing, and (Mondays) anyone left without a reply.
+  sections.push(...safetyNetSections(eventsSoon, unanswered))
 
   // The work list, the same as Today. Replaces v_morning_desk sections 0-5
   // (your own list, you said you would, waiting on you, money, due today,

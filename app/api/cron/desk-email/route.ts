@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { AUTO_DRAFTS_ENABLED } from '@/lib/auto-drafts'
 import { Resend } from 'resend'
 import { createServiceRoleClient } from '@/lib/supabase/service-role'
-import { buildDeskEmail, WORK_ON_NEXT_BUCKETS, type CareGap, type ClosedItem, type DeskLine, type DraftItem, type DeskTabs } from '@/lib/email/desk-email'
+import { buildDeskEmail, WORK_ON_NEXT_BUCKETS, type CareGap, type ClosedItem, type DeskLine, type DraftItem, type DeskTabs, type EventSoonLine, type UnansweredLine } from '@/lib/email/desk-email'
 import { loadTodayCore, loadSystemMisses } from '@/lib/today-source'
 import { loadMentionQueue } from '@/lib/newsletter/due'
 import { loadReaderDesk } from '@/lib/readers/desk'
@@ -64,7 +64,7 @@ export async function GET(request: NextRequest) {
   }
 
   const since = new Date(now.getTime() - 24 * 3_600_000).toISOString()
-  const [linesRes, briefRes, healthRes, closedRes, draftsRes, gapsRes, letGoRes, system, tabs, readers] = await Promise.all([
+  const [linesRes, briefRes, healthRes, closedRes, draftsRes, gapsRes, letGoRes, system, tabs, readers, nets] = await Promise.all([
     supabase.from('v_morning_desk').select('section, heading, sort, line, is_priority'),
     supabase.from('v_daily_brief').select('*').maybeSingle(),
     supabase.from('v_system_health').select('*').maybeSingle(),
@@ -88,6 +88,8 @@ export async function GET(request: NextRequest) {
     loadDeskTabs(supabase, orgId, todayCore.today),
     // Reader emails to info@ (null until migration 20261130_001 is applied)
     loadReaderDesk(supabase, orgId, new Date(now.getTime() - 26 * 3_600_000).toISOString()),
+    // 1 Dec 2026 safety nets: unlisted events in the next 14 days; Mondays, anyone left without a reply
+    loadSafetyNets(supabase, orgId, todayCore.today),
   ])
 
   const firstError = [linesRes, briefRes, healthRes, closedRes, draftsRes, gapsRes].find(r => r.error)?.error
@@ -135,6 +137,8 @@ export async function GET(request: NextRequest) {
     today: { date: todayCore.today, items: todayCore.items },
     tabs: tabs ?? undefined,
     readers: readers ?? undefined,
+    eventsSoon: nets.eventsSoon,
+    unanswered: nets.unanswered,
   })
 
   if (dry) {
@@ -198,5 +202,43 @@ async function loadDeskTabs(supabase: ReturnType<typeof createServiceRoleClient>
   } catch (e) {
     console.error('[desk-email] tabs read error:', (e as Error).message)
     return null
+  }
+}
+
+/**
+ * The two safety nets added on 1 Dec 2026. Each read fails quietly (an empty list), so a missing
+ * view (migration 20261201_003 not yet applied) never stops the desk email.
+ */
+async function loadSafetyNets(
+  supabase: ReturnType<typeof createServiceRoleClient>, orgId: string, today: string,
+): Promise<{ eventsSoon: EventSoonLine[]; unanswered: UnansweredLine[] }> {
+  const in14 = new Date(Date.parse(`${today}T00:00:00Z`) + 15 * 86400000).toISOString()
+  const isMonday = new Date(`${today}T12:00:00Z`).getUTCDay() === 1
+  const [ev, un] = await Promise.all([
+    supabase.from('v_listing_requests')
+      .select('title, business_name, requester_name, requester_email, status, event_starts_at')
+      .eq('organization_id', orgId).eq('is_open', true)
+      .in('status', ['not_sent', 'with_cleo', 'cleo_replied', 'possible'])
+      .gte('event_starts_at', `${today}T00:00:00Z`).lt('event_starts_at', in14)
+      .order('event_starts_at'),
+    isMonday
+      ? supabase.from('v_unanswered_recent')
+          .select('business_name, subject, days_waiting')
+          .eq('organization_id', orgId).eq('on_today', false)
+          .order('days_waiting', { ascending: false })
+      : Promise.resolve({ data: [], error: null }),
+  ])
+  if (ev.error) console.error('[desk-email] events soon:', ev.error.message)
+  if (un.error) console.error('[desk-email] unanswered:', un.error.message)
+  return {
+    eventsSoon: (ev.data ?? []).map((r) => ({
+      who: r.business_name ?? r.requester_name ?? r.requester_email ?? '(unknown)',
+      title: r.title,
+      event_date: String(r.event_starts_at).slice(0, 10),
+      status: r.status,
+    })),
+    unanswered: (un.data ?? []).map((r) => ({
+      business: r.business_name, subject: r.subject, days_waiting: Number(r.days_waiting ?? 0),
+    })),
   }
 }

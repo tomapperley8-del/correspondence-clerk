@@ -8,6 +8,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { eventLinks, parseRequests, type EntryRow, type ParsedRequest } from './parse'
 import { clearDayCache, eventByLink, findByTitle } from './website'
 
+const EVENT_EMAIL_DAYS = 60
+
 const RECHECK_DAYS = 30
 const CURRENT_DAYS = 60
 const MAX_SEARCHES = 40
@@ -49,12 +51,25 @@ async function loadEntries(supabase: SupabaseClient, orgId: string): Promise<Ent
   const out: EntryRow[] = []
   for (let from = 0; from < 5000; from += 200) {
     const { data, error } = await supabase.from('correspondence')
-      .select('id, entry_date, direction, business_id, raw_text_original')
+      .select('id, entry_date, direction, business_id, raw_text_original, formatted_text_current')
       .eq('organization_id', orgId)
       .or('raw_text_original.ilike.%Event Title:%,raw_text_original.ilike.%cleopatracw4%')
       .order('entry_date').range(from, from + 199)
     if (error) throw new Error(`reading correspondence: ${error.message}`)
     out.push(...((data ?? []) as EntryRow[]))
+    if (!data || data.length < 200) break
+  }
+  // Ordinary emails received in the last 60 days, so an event sent by email (not the form) is seen too.
+  const seen = new Set(out.map((e) => e.id))
+  const since = new Date(Date.now() - EVENT_EMAIL_DAYS * 86400000).toISOString()
+  for (let from = 0; from < 5000; from += 200) {
+    const { data, error } = await supabase.from('correspondence')
+      .select('id, entry_date, direction, business_id, raw_text_original, formatted_text_current')
+      .eq('organization_id', orgId).eq('direction', 'received').gte('entry_date', since)
+      .not('business_id', 'is', null)
+      .order('entry_date').range(from, from + 199)
+    if (error) throw new Error(`reading recent correspondence: ${error.message}`)
+    for (const e of (data ?? []) as EntryRow[]) if (!seen.has(e.id)) out.push(e)
     if (!data || data.length < 200) break
   }
   return out
@@ -129,6 +144,8 @@ export async function syncListings(supabase: SupabaseClient, orgId: string): Pro
       updated_at: new Date().toISOString(),
     }
     if (!ex?.business_set_by_hand) row.business_id = business.get(r.request_key) ?? null
+    // An event emailed in: its date comes from the email until the website gives a better one.
+    if (r.event_date && !ex?.event_starts_at) row.event_starts_at = r.event_date
     return { r, ex, row }
   })
 
@@ -164,7 +181,7 @@ export async function syncListings(supabase: SupabaseClient, orgId: string): Pro
     Object.assign(j.row, {
       website_state: state, match_kind: kind,
       website_event_id: ev?.id ?? null, website_url: ev?.url ?? null, website_title: ev?.title ?? null,
-      website_published_at: ev?.published_at ?? null, event_starts_at: ev?.starts_at ?? null, checked_at: checkedAt,
+      website_published_at: ev?.published_at ?? null, event_starts_at: ev?.starts_at ?? j.r.event_date ?? null, checked_at: checkedAt,
       website_gone_at: null,
     })
   }
