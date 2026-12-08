@@ -70,8 +70,8 @@ export type DocOps = {
   tickLabel: string
 }
 
-/** Strip a list's key prefix ("nl|"). */
-const bareKey = (k: string) => k.replace(/^nl\|/, '')
+/** Strip a list's key prefix ("nl|", "biz|<id>|"). */
+const bareKey = (k: string) => k.replace(/^.*\|/, '')
 
 export const TODAY_OPS: DocOps = {
   addLine: (title, position) => addMyListLine({ title, position }),
@@ -147,7 +147,10 @@ export function DocList({
   title = 'My list',
   hint = 'Click a line to type. Enter for a new line. Saves as you go.',
   frame = true,
+  showBusiness = true,
 }: {
+  /** The business chip (off on a business's own page). */
+  showBusiness?: boolean
   ops?: DocOps
   title?: string
   hint?: string
@@ -581,7 +584,7 @@ export function DocList({
                 <div className="flex items-center gap-1.5 shrink-0">
                   {src?.editable ? (
                     <>
-                      <BusinessChip name={bizName} id={bizId} onPick={(b) => setBusiness(line, b)} />
+                      {showBusiness && <BusinessChip name={bizName} id={bizId} onPick={(b) => setBusiness(line, b)} />}
                       <DateChip date={date} pill={pill} onPick={(d) => setDate(line, d)} />
                     </>
                   ) : src?.dateEditable ? (

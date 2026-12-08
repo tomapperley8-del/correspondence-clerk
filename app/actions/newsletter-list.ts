@@ -4,7 +4,7 @@ import { createClient } from '@/lib/supabase/server'
 import { getCurrentUserOrganizationId } from '@/lib/auth-helpers'
 import { NEWSLETTER_CATEGORY } from '@/lib/calendar'
 import { markNewsletterUsed, type NewsletterItem } from '@/app/actions/calendar'
-import type { TodayPin } from '@/app/actions/today-pins'
+import { getListPins, type TodayPin } from '@/app/actions/today-pins'
 
 // The Newsletter tab's next-issue list as a document (Stage 21b, Tom 8 Dec 2026). The order and the
 // headings live in today_pins under keys that start "nl|" (`nl|task:<id>`, `nl|editorial:<id>`,
@@ -28,29 +28,7 @@ async function ctx() {
  * end in date order; lines ticked before today are cleared.
  */
 export async function getNewsletterPins(itemKeys: string[], today: string): Promise<TodayPin[]> {
-  const c = await ctx()
-  if ('error' in c) return []
-  const { data, error } = await c.supabase
-    .from('today_pins')
-    .select('item_key, position, label, done_on')
-    .eq('organization_id', c.orgId)
-    .like('item_key', `${NL}%`)
-    .order('position')
-  if (error) return itemKeys.map((k, i) => ({ item_key: `${NL}${k}`, position: i + 1, label: null, done_on: null }))
-  let pins = (data ?? []) as TodayPin[]
-  const old = pins.filter((p) => p.done_on && p.done_on < today).map((p) => p.item_key)
-  if (old.length) {
-    await c.supabase.from('today_pins').delete().eq('organization_id', c.orgId).in('item_key', old)
-    pins = pins.filter((p) => !old.includes(p.item_key))
-  }
-  const have = new Set(pins.map((p) => p.item_key))
-  let last = pins.at(-1)?.position ?? 0
-  const missing = itemKeys.filter((k) => !have.has(`${NL}${k}`)).map((k) => ({ organization_id: c.orgId, item_key: `${NL}${k}`, position: ++last, label: null }))
-  if (missing.length) {
-    const added = await c.supabase.from('today_pins').upsert(missing, { onConflict: 'organization_id,item_key', ignoreDuplicates: true })
-    if (!added.error) pins = [...pins, ...missing.map((m) => ({ item_key: m.item_key, position: m.position, label: null, done_on: null }))]
-  }
-  return pins
+  return getListPins(NL, itemKeys, today)
 }
 
 /** A line typed on the list: a For Newsletter to-do for the issue, in Tom's words, placed there. */

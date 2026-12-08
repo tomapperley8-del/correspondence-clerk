@@ -23,8 +23,10 @@ import type { OneOffSale } from '@/app/actions/contracts'
 import { SuccessBanner } from '@/components/SuccessBanner'
 import { OpenThreadsCard } from '@/components/OpenThreadsCard'
 import { Breadcrumbs } from '@/components/Breadcrumbs'
-import { createTask, createTaskFromCorrespondence, updateTask } from '@/app/actions/tasks'
+import { createTaskFromCorrespondence, updateTask } from '@/app/actions/tasks'
 import { getBusinessGlance, type BusinessGlance as GlanceData } from '@/app/actions/business-glance'
+import type { TodayPin } from '@/app/actions/today-pins'
+import { BusinessTodos } from './BusinessTodos'
 import { createUnformattedCorrespondence } from '@/app/actions/ai-formatter'
 import { type MembershipType } from '@/app/actions/membership-types'
 import { formatDateGB } from '@/lib/utils'
@@ -78,6 +80,9 @@ interface Props {
   routineDrafts: RoutineDraft[]
   oneOffSales: OneOffSale[]
   initialGlance: GlanceData | null
+  /** Order and headings of the to-do list (Stage 21c). */
+  todoPins: TodayPin[]
+  today: string
   aiEnabled: boolean
   saved?: string
   /** Opens the at-a-glance page on this tab (Today's "Log renewal" uses details). */
@@ -96,6 +101,8 @@ export function BusinessDetailClient({
   routineDrafts,
   oneOffSales,
   initialGlance,
+  todoPins,
+  today,
   aiEnabled,
   saved,
   initialTab,
@@ -181,8 +188,6 @@ export function BusinessDetailClient({
   const [summaryRefreshTrigger, setSummaryRefreshTrigger] = useState(0)
 
   // Quick actions state
-  const [quickTaskTitle, setQuickTaskTitle] = useState('')
-  const [quickTaskOpen, setQuickTaskOpen] = useState(false)
   const [quickNoteText, setQuickNoteText] = useState('')
   const [quickNoteOpen, setQuickNoteOpen] = useState(false)
   const [quickSaving, setQuickSaving] = useState(false)
@@ -647,42 +652,6 @@ export function BusinessDetailClient({
       >
         + Entry
       </Link>
-      {!quickTaskOpen ? (
-        <button
-          onClick={() => setQuickTaskOpen(true)}
-          className="text-xs font-semibold px-3 py-1.5 border border-brand-navy/30 text-brand-navy hover:bg-brand-navy/5 transition-colors"
-        >
-          + Task
-        </button>
-      ) : (
-        <form
-          className="flex items-center gap-2 flex-1"
-          onSubmit={async (e) => {
-            e.preventDefault()
-            if (!quickTaskTitle.trim()) return
-            setQuickSaving(true)
-            const result = await createTask({ title: quickTaskTitle.trim(), category: 'work', business_id: businessId })
-            setQuickSaving(false)
-            if (result.error) toast.error(result.error)
-            else { toast.success('Task added'); setQuickTaskTitle(''); setQuickTaskOpen(false); await refreshGlance() }
-          }}
-        >
-          <input
-            autoFocus
-            type="text"
-            value={quickTaskTitle}
-            onChange={(e) => setQuickTaskTitle(e.target.value)}
-            placeholder="Task title..."
-            className="text-sm px-2 py-1 border border-gray-300 flex-1 min-w-0 focus:outline-none focus:border-brand-navy"
-          />
-          <button type="submit" disabled={quickSaving} className="text-xs font-semibold px-2 py-1 bg-brand-navy text-white">
-            {quickSaving ? '...' : 'Add'}
-          </button>
-          <button type="button" onClick={() => { setQuickTaskOpen(false); setQuickTaskTitle('') }} className="text-xs text-gray-500 hover:text-gray-700 px-1">
-            Cancel
-          </button>
-        </form>
-      )}
       <ForNewsletterButton
         from="business"
         id={businessId}
@@ -912,6 +881,8 @@ export function BusinessDetailClient({
         />
 
         {quickActionsBar}
+
+        <BusinessTodos businessId={businessId} tasks={glance?.tasks ?? []} pins={todoPins} today={today} onChanged={refreshGlance} />
 
         <BusinessTimeline
           correspondence={correspondence}
