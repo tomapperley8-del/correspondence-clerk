@@ -31,6 +31,7 @@ export async function getTodayPins(today?: string): Promise<TodayPin[]> {
     .from('today_pins')
     .select('item_key, position, label, done_on')
     .eq('organization_id', c.orgId)
+    .not('item_key', 'like', 'nl|%') // the Newsletter tab's list (newsletter-list.ts)
     .order('position')
   if (!withDone.error) {
     const pins = (withDone.data ?? []) as TodayPin[]
@@ -43,6 +44,7 @@ export async function getTodayPins(today?: string): Promise<TodayPin[]> {
     .from('today_pins')
     .select('item_key, position, label')
     .eq('organization_id', c.orgId)
+    .not('item_key', 'like', 'nl|%') // the Newsletter tab's list (newsletter-list.ts)
     .order('position')
   if (error) return []
   return (data ?? []) as TodayPin[]
@@ -81,11 +83,11 @@ export async function addMyListLine(input: { title: string; position: number; du
   return { key, taskId: data.id as string }
 }
 
-/** A heading line (Tom's own words), at a given place. */
-export async function addMyListHeading(text: string, position: number): Promise<{ key?: string; error?: string }> {
+/** A heading line (Tom's own words), at a given place. `list` is '' for My list, 'nl|' for the Newsletter tab. */
+export async function addMyListHeading(text: string, position: number, list: '' | 'nl|' = ''): Promise<{ key?: string; error?: string }> {
   const c = await ctx()
   if ('error' in c) return c
-  const key = `heading:${crypto.randomUUID()}`
+  const key = `${list}heading:${crypto.randomUUID()}`
   const { error } = await c.supabase.from('today_pins').insert({ organization_id: c.orgId, item_key: key, label: text, position })
   return error ? { error: error.message } : { key }
 }
@@ -94,9 +96,10 @@ export async function addMyListHeading(text: string, position: number): Promise<
 export async function saveMyListText(key: string, text: string): Promise<{ error?: string }> {
   const c = await ctx()
   if ('error' in c) return c
-  if (key.startsWith('task:')) {
+  const bare = key.replace(/^nl\|/, '')
+  if (bare.startsWith('task:')) {
     if (!text.trim()) return {}
-    const { error } = await c.supabase.from('tasks').update({ title: text }).eq('id', key.slice(5)).eq('organization_id', c.orgId)
+    const { error } = await c.supabase.from('tasks').update({ title: text }).eq('id', bare.slice(5)).eq('organization_id', c.orgId)
     if (error) return { error: error.message }
   }
   const { error } = await c.supabase.from('today_pins').update({ label: text }).eq('organization_id', c.orgId).eq('item_key', key)
