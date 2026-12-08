@@ -1,9 +1,10 @@
 import { getNewsletterTab } from '@/app/actions/newsletter-tab'
 import { getNewsletterList } from '@/app/actions/calendar'
+import { getNewsletterPins } from '@/app/actions/newsletter-list'
 import { NewsletterTab } from './_components/NewsletterTab'
 
 // The Newsletter tab (UI overhaul Stage 16a, layout B): a strip of Wednesdays,
-// the next issue's list (the same list as Today), and views for contributors,
+// the next issue's list (its own order; a folded copy shows on Today), and views for contributors,
 // freebies, Club Card, deal promises, markets, every item and mentions to check.
 
 export const metadata = {
@@ -12,6 +13,9 @@ export const metadata = {
 
 export default async function NewsletterPage({ searchParams }: { searchParams: Promise<{ view?: string; issue?: string }> }) {
   const [result, next, params] = await Promise.all([getNewsletterTab(), getNewsletterList(), searchParams])
+  // The next issue's order and headings (Stage 21b): new items go to the end.
+  const london = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date())
+  const pins = await getNewsletterPins((next.data?.items ?? []).map((n) => n.key), london)
 
   return (
     <div className="mx-auto px-4 py-4 max-w-[1400px]">
@@ -29,6 +33,7 @@ export default async function NewsletterPage({ searchParams }: { searchParams: P
         <NewsletterTab
           data={result.data}
           next={next.data ?? { wednesday: result.data.today, items: [] }}
+          pins={pins}
           initialView={params.view}
           initialIssue={params.issue}
         />

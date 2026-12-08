@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState, useTransition } from 'react'
+import { useCallback, useEffect, useMemo, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { cn, formatDateGB } from '@/lib/utils'
@@ -16,9 +16,12 @@ import {
   type ContributorInput, type NewsletterTabData, type NlContributor, type NlItem, type NlPromise,
 } from '@/app/actions/newsletter-tab'
 import {
-  addCalendarItem, changeNewsletterKind, deleteNewsletterItem, markNewsletterUsed, moveNewsletterItem, undoDeleteNewsletterItem, type NewsletterItem,
+  changeNewsletterKind, deleteNewsletterItem, moveNewsletterItem, undoDeleteNewsletterItem, type NewsletterItem,
 } from '@/app/actions/calendar'
-import { CALENDAR_KINDS, type CalendarKind } from '@/lib/calendar'
+import { CALENDAR_KINDS } from '@/lib/calendar'
+import { DocList, type DocOps, type DocSource } from '@/app/today/_components/DocList'
+import { addNewsletterLine, setNewsletterDone } from '@/app/actions/newsletter-list'
+import { addMyListHeading, moveMyListLine, pinTodayItem, saveMyListText, setMyListBusiness, setMyListDate, unpinTodayItems, type TodayPin } from '@/app/actions/today-pins'
 
 // The Newsletter tab (UI overhaul Stage 16a, layout B, Tom's pick on 29 Oct):
 // a strip of Wednesdays (the next issue first), then views. The next issue's
@@ -70,9 +73,10 @@ function addDaysISO(iso: string, days: number) {
 // Stage 19: every newsletter date carries its year (DD/MM/YYYY)
 const weekdayGB = (d: string) => `${new Date(`${d}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'short', timeZone: 'UTC' })} ${dateGB(d)}`
 
-export function NewsletterTab({ data, next, initialView, initialIssue }: {
+export function NewsletterTab({ data, next, pins, initialView, initialIssue }: {
   data: NewsletterTabData
   next: { wednesday: string; items: NewsletterItem[] }
+  pins: TodayPin[]
   initialView?: string
   initialIssue?: string
 }) {
@@ -135,7 +139,7 @@ export function NewsletterTab({ data, next, initialView, initialIssue }: {
       <FilterChips label="View" value={view} onChange={setView} className="mb-4" chips={VIEWS.map((v) => ({ key: v.key, label: v.label, count: counts[v.key] }))} />
 
       {view === 'issue' && (issueId === 'next'
-        ? <NextIssue ctx={ctx} next={next} />
+        ? <NextIssue ctx={ctx} next={next} pins={pins} />
         : <IssueItems ctx={ctx} items={data.items.filter((i) => i.issue_id === issueId)} issue={data.issues.find((i) => i.id === issueId)!} />)}
       {view === 'contributors' && <Contributors ctx={ctx} />}
       {view === 'freebies' && <Freebies ctx={ctx} />}
@@ -207,12 +211,86 @@ function BizLink({ id, name }: { id: string | null; name: string | null }) {
 
 /* ---------- Next issue: Today's list, and who is due ---------- */
 
-function NextIssue({ ctx, next }: { ctx: Ctx; next: { wednesday: string; items: NewsletterItem[] } }) {
-  const { data, run, pending } = ctx
+/** What each kind of item is, under a line the app made. */
+const NL_KIND_WORDS: Record<NewsletterItem['kind'], string> = { task: 'For newsletter', commitment: 'You said you would', editorial: 'Promote my event' }
+
+function newsletterOps(wednesday: string): DocOps {
+  const refOf = (key: string) => {
+    const bare = key.replace(/^nl\|/, '')
+    return { kind: bare.split(':')[0] as NewsletterItem['kind'], id: bare.slice(bare.indexOf(':') + 1) }
+  }
+  return {
+    addLine: (title, position) => addNewsletterLine({ title, position, date: wednesday }),
+    addHeading: (text, position) => addMyListHeading(text, position, 'nl|'),
+    saveText: saveMyListText,
+    setDate: async (src, date) => {
+      if (src.taskId) return setMyListDate(src.taskId, date)
+      if (!src.ref || !date) return {}
+      return moveNewsletterItem(src.ref.kind as NewsletterItem['kind'], src.ref.id, date)
+    },
+    setBusiness: setMyListBusiness,
+    setDone: (key, done, today, label) => setNewsletterDone({ key, done, today, label }),
+    move: moveMyListLine,
+    unpin: unpinTodayItems,
+    remove: async (key, _src, label) => {
+      if (key.startsWith('nl|heading:')) return unpinTodayItems([key])
+      const { kind, id } = refOf(key)
+      const r = await deleteNewsletterItem(kind, id)
+      await unpinTodayItems([key])
+      if (r.error || !r.undo) return { error: r.error ?? 'Not deleted' }
+      const undo = r.undo
+      return {
+        undo: async () => {
+          const back = await undoDeleteNewsletterItem(undo)
+          return back.error ? back : pinTodayItem(key, label)
+        },
+      }
+    },
+    changeKind: async (_src, to) => {
+      const { kind, id } = refOf(_src.key)
+      return changeNewsletterKind(kind, id, to)
+    },
+    kinds: CALENDAR_KINDS.filter((k) => k.value !== 'newsletter'),
+    canUntick: (key) => key.startsWith('nl|task:'),
+    tickLabel: 'It has gone in',
+  }
+}
+
+function NextIssue({ ctx, next, pins }: { ctx: Ctx; next: { wednesday: string; items: NewsletterItem[] }; pins: TodayPin[] }) {
+  const { data } = ctx
   const router = useRouter()
-  const [moving, setMoving] = useState<string | null>(null)
-  const [adding, setAdding] = useState(false)
   const nextWed = next.wednesday
+  // The list's own order and headings (Stage 21b): held here so changes show at once.
+  const [myPins, setMyPins] = useState(pins)
+  const [shownPins, setShownPins] = useState(pins)
+  if (pins !== shownPins) {
+    setShownPins(pins)
+    setMyPins([...pins, ...myPins.filter((p) => p.item_key.startsWith('new:'))].sort((a, b) => a.position - b.position))
+  }
+  const ops = useMemo(() => newsletterOps(nextWed), [nextWed])
+  const byKey = useMemo(() => new Map(next.items.map((n) => [`nl|${n.key}`, n])), [next.items])
+  const lineFor = useCallback(
+    (key: string): DocSource | undefined => {
+      const n = byKey.get(key)
+      if (!n) return undefined
+      const typed = n.kind === 'task'
+      return {
+        key,
+        editable: typed,
+        taskId: typed ? n.ref_id : null,
+        text: n.title,
+        detail: typed ? null : [NL_KIND_WORDS[n.kind], n.business_name].filter(Boolean).join(' · '),
+        date: n.date,
+        businessId: n.business_id,
+        businessName: n.business_name,
+        pill: n.date ? { text: dateGB(n.date).slice(0, 5), className: n.date < data.today ? 'bg-ms-red text-ms-red-text' : 'bg-ms-green text-ms-green-text' } : null,
+        muted: false,
+        dateEditable: true,
+        ref: { kind: n.kind, id: n.ref_id },
+      }
+    },
+    [byKey, data.today],
+  )
   // Due: a monthly regular with a usual week when this is that week and they haven't been in this
   // month; anyone else when their next piece falls by this issue
   const nth = nthWednesday(nextWed)
@@ -236,60 +314,21 @@ function NextIssue({ ctx, next }: { ctx: Ctx; next: { wednesday: string; items: 
   const due = data.queue.filter((q) => !onList.has(q.business_id)).slice(0, 6)
   const lastFreebie = data.items.find((i) => i.kind === 'freebie')
 
-  function remove(n: NewsletterItem) {
-    run(async () => {
-      const r = await deleteNewsletterItem(n.kind, n.ref_id)
-      if (r.undo) {
-        const undo = r.undo
-        toast.undo(`Taken off the newsletter: ${n.title}`, async () => {
-          const back = await undoDeleteNewsletterItem(undo)
-          if (back.error) toast.error(back.error)
-          else router.refresh()
-        })
-      }
-      return r
-    }, 'Taken off the list')
-  }
-
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] gap-3">
-      <Section id="nl-next" band="newsletter" title={`Next issue, ${weekdayGB(nextWed)}`} hint="The same list as Today. Mark each one once it has gone in.">
-        <div className="mb-2">
-          <button type="button" className={btn} aria-expanded={adding} onClick={() => setAdding((a) => !a)}>{adding ? 'Close' : '+ Add item'}</button>
-        </div>
-        {adding && <AddItem ctx={ctx} wednesday={nextWed} onDone={() => setAdding(false)} />}
-        {next.items.length === 0 ? <p className="text-sm text-gray-600">Nothing on the list yet. Add from a business page, an email or the suggestions here.</p> : (
-          <ul className="divide-y divide-black/[0.06]">
-            {next.items.map((n) => (
-              <li key={n.key} className="py-2 flex flex-wrap items-center gap-2">
-                <span className="flex-[1_1_220px] min-w-0">
-                  <span className="block text-sm text-brand-dark">{n.title}</span>
-                  <span className="block text-xs text-gray-600">
-                    <BizLink id={n.business_id} name={n.business_name} />{n.business_name && n.date ? ' · ' : ''}{n.date ? dateGB(n.date) : ''}
-                  </span>
-                </span>
-                <button type="button" className={mainBtn} disabled={pending} onClick={() => run(() => markNewsletterUsed(n.kind, n.ref_id), 'Ticked off: it has gone in')}>It has gone in</button>
-                {moving === n.key ? (
-                  <input type="date" aria-label={`New date for ${n.title}`} className={input} defaultValue={n.date ?? nextWed} autoFocus
-                    onKeyDown={(e) => { if (e.key === 'Escape') setMoving(null) }}
-                    onChange={(e) => { const d = e.target.value; if (d) { setMoving(null); run(() => moveNewsletterItem(n.kind, n.ref_id, d), `Moved to ${dateGB(d)}`) } }} />
-                ) : (
-                  <button type="button" className={btn} disabled={pending} onClick={() => setMoving(n.key)}>Move</button>
-                )}
-                <select className={input} aria-label={`Change ${n.title} to another kind`} value="" disabled={pending}
-                  onChange={(e) => {
-                    const to = e.target.value as CalendarKind
-                    const k = CALENDAR_KINDS.find((c) => c.value === to)
-                    if (k) run(() => changeNewsletterKind(n.kind, n.ref_id, to), `Changed to a ${k.label.toLowerCase()}`)
-                  }}>
-                  <option value="">Change to…</option>
-                  {CALENDAR_KINDS.filter((k) => k.value !== 'newsletter').map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
-                </select>
-                <button type="button" className={btn} disabled={pending} onClick={() => remove(n)}>Delete</button>
-              </li>
-            ))}
-          </ul>
-        )}
+      <Section id="nl-next" band="newsletter" title={`Next issue, ${weekdayGB(nextWed)}`} hint="Its own list, in your order; a folded copy shows on Today. Tick each one once it has gone in.">
+        <DocList
+          pins={myPins}
+          setPins={setMyPins}
+          lineFor={lineFor}
+          today={data.today}
+          ops={ops}
+          title={`Next issue, ${weekdayGB(nextWed)}`}
+          hint="Click a line to type. Enter for a new line. New lines go in this issue. Saves as you go."
+          frame={false}
+          onChanged={() => window.dispatchEvent(new Event('cc:nav-refresh'))}
+          onRefresh={() => router.refresh()}
+        />
       </Section>
 
       <Section id="nl-due" title="Due this week" hint={`From the patterns: regulars whose piece is due (this is the ${weekWords([nth])} of the month), then members and advertisers longest without a mention.`}>
@@ -319,35 +358,6 @@ function NextIssue({ ctx, next }: { ctx: Ctx; next: { wednesday: string; items: 
         </ul>
       </Section>
     </div>
-  )
-}
-
-/** "+ Add item" (Stage 19): the same For Newsletter to-do as Today's add, so it shows on Today and the calendar's Wednesday too. */
-function AddItem({ ctx, wednesday, onDone }: { ctx: Ctx; wednesday: string; onDone: () => void }) {
-  const [title, setTitle] = useState('')
-  const [biz, setBiz] = useState<string | null>(null)
-  const [date, setDate] = useState(wednesday)
-  return (
-    <form className="mb-2 p-2 bg-brand-warm rounded-sm flex flex-wrap items-end gap-2"
-      onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); onDone() } }}
-      onSubmit={(e) => {
-        e.preventDefault()
-        if (!title.trim() || !date) return
-        if (document.getElementById('nl-add-biz')?.getAttribute('aria-invalid') === 'true') { toast.error('Pick the business from the list, or leave it empty'); return }
-        ctx.run(() => addCalendarItem({ kind: 'newsletter', title, date, business_id: biz }), `Added to the newsletter for ${dateGB(date)}`)
-        onDone()
-      }}>
-      <datalist id="nl-businesses">{ctx.data.businesses.map((b) => <option key={b.id} value={b.name} />)}</datalist>
-      <label className="flex flex-col text-xs text-gray-700 gap-0.5 flex-[2_1_240px]">What goes in
-        <input className={input} required autoFocus value={title} placeholder="their autumn menu launch" onChange={(e) => setTitle(e.target.value)} />
-      </label>
-      <div className="flex-[1_1_200px]"><BusinessInput ctx={ctx} id="nl-add-biz" value={biz} onChange={setBiz} label="For a business (optional)" /></div>
-      <label className="flex flex-col text-xs text-gray-700 gap-0.5">Issue date
-        <input type="date" className={input} required value={date} onChange={(e) => setDate(e.target.value)} />
-      </label>
-      <button type="submit" className={mainBtn} disabled={ctx.pending || !title.trim()}>Add item</button>
-      <button type="button" className={btn} onClick={onDone}>Cancel</button>
-    </form>
   )
 }
 

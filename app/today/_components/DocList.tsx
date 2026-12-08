@@ -41,6 +41,65 @@ export type DocSource = {
   businessName: string | null
   pill: { text: string; className: string } | null
   muted: boolean
+  /** A line the app made whose date can still be moved (newsletter items). */
+  dateEditable?: boolean
+  /** Where the line comes from, for lists that need it (the newsletter's item kind and id). */
+  ref?: { kind: string; id: string }
+}
+
+type Result = { error?: string }
+
+/** How a list saves. My list on Today uses TODAY_OPS; the Newsletter tab has its own. */
+export type DocOps = {
+  addLine: (title: string, position: number) => Promise<{ key?: string; error?: string }>
+  addHeading: (text: string, position: number) => Promise<{ key?: string; error?: string }>
+  saveText: (key: string, text: string) => Promise<Result>
+  setDate: (src: DocSource, date: string | null) => Promise<Result>
+  setBusiness: (taskId: string, businessId: string | null) => Promise<Result>
+  setDone: (key: string, done: boolean, today: string, label: string) => Promise<Result>
+  move: (key: string, position: number) => Promise<Result>
+  unpin: (keys: string[]) => Promise<Result>
+  /** Delete the line's own record (a typed to-do, a newsletter item); returns an Undo when it can. */
+  remove: (key: string, src: DocSource | null, label: string) => Promise<{ error?: string; undo?: () => Promise<Result> }>
+  changeKind: (src: DocSource, to: CalendarKind) => Promise<Result>
+  /** Kinds offered under Change to. */
+  kinds: readonly { value: CalendarKind; label: string }[]
+  /** Whether a ticked line can be unticked. */
+  canUntick: (key: string) => boolean
+  /** What the tick box means, for screen readers ("Done", "It has gone in"). */
+  tickLabel: string
+}
+
+/** Strip a list's key prefix ("nl|"). */
+const bareKey = (k: string) => k.replace(/^nl\|/, '')
+
+export const TODAY_OPS: DocOps = {
+  addLine: (title, position) => addMyListLine({ title, position }),
+  addHeading: (text, position) => addMyListHeading(text, position),
+  saveText: saveMyListText,
+  setDate: (src, date) => (src.taskId ? setMyListDate(src.taskId, date) : Promise.resolve({})),
+  setBusiness: setMyListBusiness,
+  setDone: (key, done, today) => setMyListDone({ key, done, today }),
+  move: moveMyListLine,
+  unpin: unpinTodayItems,
+  remove: async (key, _src, label) => {
+    if (!key.startsWith('task:')) return unpinTodayItems([key]) // a heading, or a line the app made: off My list only
+    const r = await deleteTodayTask(key.slice(5))
+    await unpinTodayItems([key])
+    if (r.error || r.backupId === undefined) return { error: r.error ?? 'Not deleted' }
+    const backupId = r.backupId
+    return {
+      undo: async () => {
+        const back = await undoDeleteTodayTask(backupId)
+        if (back.error) return back
+        return pinTodayItem(key, label)
+      },
+    }
+  },
+  changeKind: async (src, to) => (src.taskId ? changeTaskKind(src.taskId, to) : { error: 'Not a to-do' }),
+  kinds: CALENDAR_KINDS.filter((k) => k.value !== 'todo'),
+  canUntick: () => true,
+  tickLabel: 'Done',
 }
 
 type Line = {
@@ -84,7 +143,16 @@ export function DocList({
   today,
   onChanged,
   onRefresh,
+  ops = TODAY_OPS,
+  title = 'My list',
+  hint = 'Click a line to type. Enter for a new line. Saves as you go.',
+  frame = true,
 }: {
+  ops?: DocOps
+  title?: string
+  hint?: string
+  /** Draw its own box and heading (Today); off when a page's section already has them. */
+  frame?: boolean
   /** Held by the page, so Add to my list elsewhere shows here at once. */
   pins: TodayPin[]
   setPins: React.Dispatch<React.SetStateAction<TodayPin[]>>
@@ -111,14 +179,14 @@ export function DocList({
   const sourceFor = (key: string, label: string | null): DocSource | null => {
     const hit = lineFor(key)
     if (hit) return hit
-    if (!local.current.has(key) || !key.startsWith('task:')) return null
-    return { key, editable: true, taskId: key.slice(5), text: label ?? '', detail: null, date: null, businessId: null, businessName: null, pill: null, muted: false }
+    if (!local.current.has(key) || !bareKey(key).startsWith('task:')) return null
+    return { key, editable: true, taskId: bareKey(key).slice(5), text: label ?? '', detail: null, date: null, businessId: null, businessName: null, pill: null, muted: false }
   }
 
   const lines = useMemo<Line[]>(() => {
     const out: Line[] = []
     for (const p of pins) {
-      const heading = p.item_key.startsWith('heading:')
+      const heading = bareKey(p.item_key).startsWith('heading:')
       const fresh = p.item_key.startsWith('new:')
       const src = heading || fresh ? null : sourceFor(p.item_key, p.label)
       const done = !!p.done_on
@@ -131,15 +199,15 @@ export function DocList({
 
   // Pins whose line has gone (paid, replied) drop off by themselves (as before, 1 Dec).
   const stale = pins
-    .filter((p) => !p.item_key.startsWith('heading:') && !p.item_key.startsWith('new:') && !p.done_on && !sourceFor(p.item_key, p.label))
+    .filter((p) => !bareKey(p.item_key).startsWith('heading:') && !p.item_key.startsWith('new:') && !p.done_on && !sourceFor(p.item_key, p.label))
     .map((p) => p.item_key)
     .join('|')
   useEffect(() => {
     if (!stale) return
     const keys = stale.split('|')
     setPins((ps) => ps.filter((p) => !keys.includes(p.item_key)))
-    unpinTodayItems(keys)
-  }, [stale, setPins])
+    ops.unpin(keys)
+  }, [stale, setPins, ops])
 
   useLayoutEffect(() => {
     const f = focusNext.current
@@ -175,7 +243,7 @@ export function DocList({
     const had = creating.current.get(tempKey)
     if (had) return had
     const asHeading = /^#\s/.test(text)
-    const p = (asHeading ? addMyListHeading(text.replace(/^#\s+/, ''), position) : addMyListLine({ title: text, position })).then((r) => {
+    const p = (asHeading ? ops.addHeading(text.replace(/^#\s+/, ''), position) : ops.addLine(text, position)).then((r) => {
       if (r.error || !r.key) {
         toast.error(r.error ?? 'Not saved')
         creating.current.delete(tempKey)
@@ -219,11 +287,11 @@ export function DocList({
       const before = creating.current.get(line.key)
       const key = await create(line.key, text, line.position)
       // Typed more while it was being made: save the latest words too.
-      if (key && before) await saveMyListText(key, text)
+      if (key && before) await ops.saveText(key, text)
       return
     }
     if (!line.heading && !text.trim()) return // an emptied to-do keeps its words until deleted
-    const r = await saveMyListText(keyOf(line.key), text)
+    const r = await ops.saveText(keyOf(line.key), text)
     if (r.error) toast.error(`Not saved: ${r.error}`)
   }
 
@@ -262,30 +330,23 @@ export function DocList({
     const pending = creating.current.get(line.key)
     const key = pending ? await pending : line.fresh ? null : line.key
     if (!key) return
-    if (key.startsWith('task:')) {
-      const r = await deleteTodayTask(key.slice(5))
-      await unpinTodayItems([key])
-      if (r.error || r.backupId === undefined) {
-        toast.error(r.error ?? 'Not deleted')
-        return
-      }
-      const backupId = r.backupId
-      const words = line.label || line.src?.text || 'line'
+    const words = textOf(line) || line.label || 'line'
+    const r = await ops.remove(key, line.src, words)
+    if (r.error) {
+      toast.error(r.error)
+      return
+    }
+    const undo = r.undo
+    if (undo) {
       toast.undo(`Deleted: ${words}`, async () => {
-        const back = await undoDeleteTodayTask(backupId)
-        if (back.error) toast.error(back.error)
-        else {
-          local.current.add(key)
-          await pinTodayItem(key, words)
-          await moveMyListLine(key, line.position)
-          setPins((ps) => [...ps.filter((p) => p.item_key !== key), { item_key: key, position: line.position, label: words, done_on: null }].sort((a, b) => a.position - b.position))
-          onRefresh()
-        }
+        const back = await undo()
+        if (back.error) return toast.error(back.error)
+        local.current.add(key)
+        await ops.move(key, line.position)
+        setPins((ps) => [...ps.filter((p) => p.item_key !== key), { item_key: key, position: line.position, label: words, done_on: null }].sort((a, b) => a.position - b.position))
+        onRefresh()
       })
       onChanged()
-    } else {
-      // A heading, or a line the app made: it only comes off My list.
-      await unpinTodayItems([key])
     }
   }
 
@@ -303,7 +364,7 @@ export function DocList({
       const pending = creating.current.get(line.key)
       const key = pending ? await pending : line.key
       if (!key) return
-      const r = await moveMyListLine(key, position)
+      const r = await ops.move(key, position)
       if (r.error) toast.error(r.error)
     })()
   }
@@ -312,21 +373,21 @@ export function DocList({
     const key = keyOf(line.key)
     if (!done) local.current.add(key)
     setPins((ps) => ps.map((p) => (p.item_key === line.key ? { ...p, done_on: done ? today : null, label: textOf(line) || p.label } : p)))
-    const r = await setMyListDone({ key, done, today })
+    const r = await ops.setDone(key, done, today, textOf(line) || line.label)
     if (r.error) {
       toast.error(r.error)
       setPins((ps) => ps.map((p) => (p.item_key === line.key ? { ...p, done_on: done ? null : today } : p)))
       return
     }
     onChanged()
-    if (!done && key.startsWith('task:')) onRefresh()
+    if (!done && bareKey(key).startsWith('task:')) onRefresh()
   }
 
   async function setDate(line: Line, date: string | null) {
-    const taskId = line.src?.taskId
-    if (!taskId) return
+    const src = line.src
+    if (!src) return
     edit(line.key, { date })
-    const r = await setMyListDate(taskId, date)
+    const r = await ops.setDate(src, date)
     if (r.error) toast.error(r.error)
     else onChanged()
   }
@@ -335,14 +396,14 @@ export function DocList({
     const taskId = line.src?.taskId
     if (!taskId) return
     edit(line.key, { businessId: biz?.id ?? null, businessName: biz?.name ?? null })
-    const r = await setMyListBusiness(taskId, biz?.id ?? null)
+    const r = await ops.setBusiness(taskId, biz?.id ?? null)
     if (r.error) toast.error(r.error)
   }
 
   async function changeKind(line: Line, to: CalendarKind) {
-    const taskId = line.src?.taskId
-    if (!taskId) return
-    const r = await changeTaskKind(taskId, to)
+    const src = line.src
+    if (!src) return
+    const r = await ops.changeKind(src, to)
     if (r.error) toast.error(r.error)
     else {
       toast.success(`Now: ${CALENDAR_KINDS.find((k) => k.value === to)?.label}`)
@@ -379,7 +440,7 @@ export function DocList({
 
   const menuFor = (line: Line, index: number): MenuEntry[] => {
     const entries: MenuEntry[] = []
-    if (line.src?.editable) {
+    if (line.src?.editable || line.src?.dateEditable) {
       const date = edits.get(line.key)?.date !== undefined ? edits.get(line.key)!.date! : line.src.date
       entries.push({
         group: 'Snooze',
@@ -389,7 +450,7 @@ export function DocList({
           { label: '1 week', onSelect: () => setDate(line, addDays(date && date > today ? date : today, 7)) },
         ],
       })
-      entries.push({ group: 'Change to', items: CALENDAR_KINDS.filter((k) => k.value !== 'todo').map((k) => ({ label: k.label, onSelect: () => changeKind(line, k.value) })) })
+      entries.push({ group: 'Change to', items: ops.kinds.map((k) => ({ label: k.label, onSelect: () => changeKind(line, k.value) })) })
     }
     const biz = line.src?.businessId
     if (biz) entries.push({ label: 'Open the business', href: `/businesses/${biz}` })
@@ -399,12 +460,16 @@ export function DocList({
   }
 
   return (
-    <section aria-labelledby="my-list-h" className="bg-white rounded-sm border-2 border-brand-navy/25 shadow-[var(--shadow-md)] overflow-hidden">
-      <div className="flex items-baseline gap-3 px-4 pt-3 pb-2">
-        <h2 id="my-list-h" className="text-2xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>My list</h2>
-        <span className="text-xs text-gray-600">Click a line to type. Enter for a new line. Saves as you go.</span>
-      </div>
-      <ul aria-label="My list" className="border-t border-black/[0.06]">
+    <section aria-label={title} className={frame ? 'bg-white rounded-sm border-2 border-brand-navy/25 shadow-[var(--shadow-md)] overflow-hidden' : undefined}>
+      {frame ? (
+        <div className="flex items-baseline gap-3 px-4 pt-3 pb-2">
+          <h2 className="text-2xl font-semibold text-brand-dark" style={{ fontFamily: 'var(--font-serif)' }}>{title}</h2>
+          <span className="text-xs text-gray-600">{hint}</span>
+        </div>
+      ) : (
+        <p className="text-xs text-gray-600 pb-2">{hint}</p>
+      )}
+      <ul aria-label={title} className="border-t border-black/[0.06]">
         {lines.map((line, index) => {
           const e = edits.get(line.key)
           const text = textOf(line)
@@ -413,7 +478,7 @@ export function DocList({
           const date = e?.date !== undefined ? e.date : src?.date ?? null
           const bizId = e?.businessId !== undefined ? e.businessId : src?.businessId ?? null
           const bizName = e?.businessName !== undefined ? e.businessName : src?.businessName ?? null
-          const pill = src?.editable ? datePill(date, today) : src?.pill ?? null
+          const pill = src?.editable || (src?.dateEditable && e?.date !== undefined) ? datePill(date, today) : src?.pill ?? null
           return (
             <li
               key={line.key}
@@ -462,9 +527,9 @@ export function DocList({
                 <input
                   type="checkbox"
                   checked={line.done}
-                  disabled={line.fresh}
+                  disabled={line.fresh || (line.done && !ops.canUntick(keyOf(line.key)))}
                   onChange={(ev) => tick(line, ev.target.checked)}
-                  aria-label={`Done: ${text || 'new line'}`}
+                  aria-label={`${ops.tickLabel}: ${text || 'new line'}`}
                   className="size-4 shrink-0 accent-brand-navy cursor-pointer"
                 />
               )}
@@ -519,6 +584,8 @@ export function DocList({
                       <BusinessChip name={bizName} id={bizId} onPick={(b) => setBusiness(line, b)} />
                       <DateChip date={date} pill={pill} onPick={(d) => setDate(line, d)} />
                     </>
+                  ) : src?.dateEditable ? (
+                    <DateChip date={date} pill={pill} onPick={(d) => d && setDate(line, d)} />
                   ) : (
                     pill && <span className={cn(chip, pill.className)}>{pill.text}</span>
                   )}
@@ -528,7 +595,7 @@ export function DocList({
                 <button type="button" className={hoverBtn} onClick={() => removeLine(line, index)}>
                   {src && !src.editable ? 'Take off' : 'Delete'}<span className="sr-only">: {text || 'line'}</span>
                 </button>
-                {!line.fresh && !line.done && (
+                {!line.fresh && !line.done && !line.heading && (
                   <span className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 ease-out">
                     <ActionMenu entries={menuFor(line, index)} accessibleLabel={`More for ${text || 'line'}`} />
                   </span>
