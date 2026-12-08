@@ -7,6 +7,7 @@ import { getActiveMembershipTypes } from '@/app/actions/membership-types'
 import { getRoutineDraftsForBusiness } from '@/app/actions/leads'
 import { getOneOffSales } from '@/app/actions/contracts'
 import { getBusinessGlance } from '@/app/actions/business-glance'
+import { getListPins } from '@/app/actions/today-pins'
 import { isAiEnabled } from '@/lib/ai/client'
 import { BusinessDetailClient } from './_components/BusinessDetailClient'
 
@@ -37,6 +38,11 @@ export default async function BusinessDetailPage({
     redirect('/businesses')
   }
 
+  // The to-do list's order and headings (Stage 21c): open hand-written to-dos, new ones at the end.
+  const london = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date())
+  const openTodos = (glanceResult.data?.tasks ?? []).filter((t) => t.status === 'open' && t.source === 'manual').reverse()
+  const todoPins = await getListPins(`biz|${id}|`, openTodos.map((t) => `task:${t.id}`), london)
+
   return (
     <BusinessDetailClient
       business={businessResult.data}
@@ -49,6 +55,8 @@ export default async function BusinessDetailPage({
       routineDrafts={draftsResult.data ?? []}
       oneOffSales={oneOffsResult.data ?? []}
       initialGlance={glanceResult.data ?? null}
+      todoPins={todoPins}
+      today={london}
       aiEnabled={isAiEnabled()}
       saved={saved}
       fromTodos={from === 'todos'}

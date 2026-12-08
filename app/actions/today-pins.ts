@@ -31,7 +31,7 @@ export async function getTodayPins(today?: string): Promise<TodayPin[]> {
     .from('today_pins')
     .select('item_key, position, label, done_on')
     .eq('organization_id', c.orgId)
-    .not('item_key', 'like', 'nl|%') // the Newsletter tab's list (newsletter-list.ts)
+    .not('item_key', 'like', '%|%') // other lists' lines: Newsletter 'nl|', business pages 'biz|<id>|'
     .order('position')
   if (!withDone.error) {
     const pins = (withDone.data ?? []) as TodayPin[]
@@ -44,7 +44,7 @@ export async function getTodayPins(today?: string): Promise<TodayPin[]> {
     .from('today_pins')
     .select('item_key, position, label')
     .eq('organization_id', c.orgId)
-    .not('item_key', 'like', 'nl|%') // the Newsletter tab's list (newsletter-list.ts)
+    .not('item_key', 'like', '%|%') // other lists' lines: Newsletter 'nl|', business pages 'biz|<id>|'
     .order('position')
   if (error) return []
   return (data ?? []) as TodayPin[]
@@ -83,8 +83,8 @@ export async function addMyListLine(input: { title: string; position: number; du
   return { key, taskId: data.id as string }
 }
 
-/** A heading line (Tom's own words), at a given place. `list` is '' for My list, 'nl|' for the Newsletter tab. */
-export async function addMyListHeading(text: string, position: number, list: '' | 'nl|' = ''): Promise<{ key?: string; error?: string }> {
+/** A heading line (Tom's own words), at a given place. `list` is '' for My list, 'nl|' for the Newsletter tab, 'biz|<id>|' for a business page. */
+export async function addMyListHeading(text: string, position: number, list = ''): Promise<{ key?: string; error?: string }> {
   const c = await ctx()
   if ('error' in c) return c
   const key = `${list}heading:${crypto.randomUUID()}`
@@ -96,7 +96,7 @@ export async function addMyListHeading(text: string, position: number, list: '' 
 export async function saveMyListText(key: string, text: string): Promise<{ error?: string }> {
   const c = await ctx()
   if ('error' in c) return c
-  const bare = key.replace(/^nl\|/, '')
+  const bare = key.replace(/^.*\|/, '')
   if (bare.startsWith('task:')) {
     if (!text.trim()) return {}
     const { error } = await c.supabase.from('tasks').update({ title: text }).eq('id', bare.slice(5)).eq('organization_id', c.orgId)
@@ -129,7 +129,8 @@ export async function setMyListBusiness(taskId: string, businessId: string | nul
 export async function setMyListDone(input: { key: string; done: boolean; today: string }): Promise<{ error?: string }> {
   const c = await ctx()
   if ('error' in c) return c
-  const [kind, id] = [input.key.split(':')[0], input.key.slice(input.key.indexOf(':') + 1)]
+  const bare = input.key.replace(/^.*\|/, '') // a business page's 'biz|<id>|task:…'
+  const [kind, id] = [bare.split(':')[0], bare.slice(bare.indexOf(':') + 1)]
   if (kind === 'task') {
     const { error } = await c.supabase
       .from('tasks')
@@ -246,4 +247,62 @@ export async function addTypedTodayItem(input: { title: string; due_date?: strin
   const created = await createTask({ title, due_date: input.due_date || null, business_id: input.business_id || null })
   if (created.error || !created.data) return { error: created.error ?? 'Not added' }
   return pinTodayItem(`task:${created.data.id}`, title)
+}
+
+/**
+ * Another list's order (Stage 21: the Newsletter tab 'nl|', a business page 'biz|<id>|'). Lines not
+ * placed yet go to the end in the order given; lines ticked before today are cleared.
+ */
+export async function getListPins(prefix: string, itemKeys: string[], today: string): Promise<TodayPin[]> {
+  const fallback = itemKeys.map((k, i) => ({ item_key: `${prefix}${k}`, position: i + 1, label: null, done_on: null }))
+  if (!/^[a-z]+\|([0-9a-f-]{36}\|)?$/.test(prefix)) return fallback
+  const c = await ctx()
+  if ('error' in c) return []
+  const { data, error } = await c.supabase
+    .from('today_pins')
+    .select('item_key, position, label, done_on')
+    .eq('organization_id', c.orgId)
+    .like('item_key', `${prefix}%`)
+    .order('position')
+  if (error) return fallback
+  let pins = (data ?? []) as TodayPin[]
+  const old = pins.filter((p) => p.done_on && p.done_on < today).map((p) => p.item_key)
+  if (old.length) {
+    await c.supabase.from('today_pins').delete().eq('organization_id', c.orgId).in('item_key', old)
+    pins = pins.filter((p) => !old.includes(p.item_key))
+  }
+  const have = new Set(pins.map((p) => p.item_key))
+  let last = pins.at(-1)?.position ?? 0
+  const missing = itemKeys.filter((k) => !have.has(`${prefix}${k}`)).map((k) => ({ organization_id: c.orgId, item_key: `${prefix}${k}`, position: ++last, label: null }))
+  if (missing.length) {
+    const added = await c.supabase.from('today_pins').upsert(missing, { onConflict: 'organization_id,item_key', ignoreDuplicates: true })
+    if (!added.error) pins = [...pins, ...missing.map((m) => ({ item_key: m.item_key, position: m.position, label: null, done_on: null }))]
+  }
+  return pins
+}
+
+/** A to-do typed on a business page's list: a hand-written to-do for that business, placed there. */
+export async function addBusinessLine(input: { businessId: string; title: string; position: number }): Promise<{ key?: string; error?: string }> {
+  const c = await ctx()
+  if ('error' in c) return c
+  const { data, error } = await c.supabase
+    .from('tasks')
+    .insert({
+      title: input.title,
+      business_id: input.businessId,
+      category: 'work',
+      type: 'task',
+      status: 'open',
+      is_priority: false,
+      source: 'manual',
+      organization_id: c.orgId,
+      position: 0,
+    })
+    .select('id')
+    .single()
+  if (error || !data) return { error: error?.message ?? 'Not added' }
+  const key = `biz|${input.businessId}|task:${data.id}`
+  const pinned = await c.supabase.from('today_pins').insert({ organization_id: c.orgId, item_key: key, label: input.title, position: input.position })
+  if (pinned.error) return { error: pinned.error.message }
+  return { key }
 }
