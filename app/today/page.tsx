@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation'
 import { getTodayData, getSystemMisses } from '@/app/actions/today'
 import { getCalendarItems, getNewsletterList } from '@/app/actions/calendar'
-import { getTodayPins } from '@/app/actions/today-pins'
+import { getTodayPins, getTodayNotes } from '@/app/actions/today-pins'
 import { addDays } from '@/lib/today'
 import { weekStart } from '@/lib/calendar'
 import { TodayClient } from './_components/TodayClient'
@@ -17,13 +17,19 @@ export const metadata = {
 }
 
 export default async function TodayPage() {
-  const [result, misses, pins] = await Promise.all([getTodayData(), getSystemMisses(), getTodayPins()])
+  // Everything in one round (Tom, 8 Dec: "the pages take too long to load"). The calendar's week
+  // comes from the London date here rather than waiting for the list to say what day it is.
+  const london = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date())
+  const start = weekStart(london)
+  const [result, misses, pins, notes, calendar, newsletter] = await Promise.all([
+    getTodayData(),
+    getSystemMisses(),
+    getTodayPins(london),
+    getTodayNotes(),
+    getCalendarItems(start, addDays(start, 6)),
+    getNewsletterList(),
+  ])
   if (result.error === 'Unauthorized') redirect('/login')
-  // Stage 12: the calendar's first week and the newsletter list come with the page.
-  const start = result.data ? weekStart(result.data.today) : null
-  const [calendar, newsletter] = start
-    ? await Promise.all([getCalendarItems(start, addDays(start, 6)), getNewsletterList()])
-    : [null, null]
 
   return (
     <div className="mx-auto px-4 py-4 max-w-[1440px]">
@@ -33,9 +39,10 @@ export default async function TodayPage() {
       ) : (
         <TodayClient
           data={result.data}
-          calendar={calendar?.data ?? []}
-          newsletter={newsletter?.data ?? { wednesday: result.data.today, items: [] }}
+          calendar={calendar.data ?? []}
+          newsletter={newsletter.data ?? { wednesday: result.data.today, items: [] }}
           pins={pins}
+          notes={notes}
         />
       )}
     </div>
